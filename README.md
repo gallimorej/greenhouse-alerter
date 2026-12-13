@@ -32,6 +32,171 @@ greenhouse-admin    Cloud Run behind IAP; status, kill switch, reconcile, sensor
 
 New deployments start in **shadow mode**: decisions are computed and logged, but no commands are sent until **Send commands** is pressed on the admin page.
 
+## Dependencies
+
+### Accounts and hardware
+
+- **SensorPush:** a sensor and a gateway on one SensorPush account. The cloud API only has readings that a gateway has uploaded.
+- **IFTTT:** an account with the [Webhooks service](https://ifttt.com/maker_webhooks) connected, and two applets on the **Receive a web request** trigger, one per event: `start_greenhouse_fans` and `stop_greenhouse_fans` (the defaults; the names are editable in the admin settings). Each applet must set the fan switch on or off, not toggle it. Don't use the "with a JSON payload" trigger: it listens on a different URL, and the worker sends a POST with no body.
+- **Google Cloud:** a project with billing enabled.
+- **GitHub:** this repository. Its Actions workflow runs the checks and deploys.
+
+### Tools
+
+- Python 3.12 or later.
+- The Google Cloud SDK (`gcloud`). The Firestore emulator, used by some tests, also needs Java (CI uses 21).
+- Terraform 1.9 or later (CI pins 1.16.6).
+- Docker, only if you want to build the image locally. CI builds the deployed image.
+
+### Python libraries
+
+Runtime (`requirements.in`):
+
+| Library | Used for |
+|---|---|
+| `requests` | Calls to the SensorPush and IFTTT APIs. Both are called directly; there is no client library for either. |
+| `google-auth` | Verifying the Scheduler's OIDC token and the IAP token |
+| `google-cloud-firestore` | Settings, controller state and audit events |
+| `google-cloud-secret-manager` | Reading secrets at startup |
+| `flask`, `flask-wtf` | The worker endpoint and the admin pages, with CSRF protection |
+| `gunicorn` | The web server in the container |
+
+Development (`requirements-dev.in`): `pytest`, `responses` (fake HTTP in tests) and `pip-audit`.
+
+`requirements.txt` and `requirements-dev.txt` pin every package with hashes; see [Updating dependencies](#updating-dependencies).
+
+## Google Cloud services
+
+| Service | What it does here |
+|---|---|
+| Cloud Run | Runs `greenhouse-worker` and `greenhouse-admin` from one image |
+| Cloud Scheduler | Calls the worker every minute (`greenhouse-tick`) |
+| Firestore | The `greenhouse` database: settings, controller state, audit events |
+| Secret Manager | SensorPush credentials, the IFTTT key and the Flask signing key |
+| Identity-Aware Proxy | Google sign-in in front of the admin service |
+| Cloud Logging and Monitoring | Log-based metrics, alert policies, the email channel, the dashboard, and the season-pause snoozes |
+| Artifact Registry | The container image repository |
+| Cloud Storage | Terraform state |
+| IAM and Workload Identity Federation | One service account each for the worker, the admin service, the scheduler and deploys; keyless deploys from GitHub Actions |
+| Cloud Billing budgets | A monthly budget with email alerts ($10 by default) |
+
+The bootstrap enables the APIs these need.
+
+## Configuration
+
+### Secrets
+
+Held in Secret Manager. Terraform creates the containers only; values are added with `gcloud`, so they never reach Terraform state. Each service reads the latest version of its secrets once, at startup.
+
+| Secret | Value | Read by |
+|---|---|---|
+| `SENSORPUSH_USER` | SensorPush account email | worker, admin |
+| `SENSORPUSH_PASSWORD` | SensorPush account password | worker, admin |
+| `IFTTT_KEY` | The Webhooks key (IFTTT → Webhooks → Documentation) | worker |
+| `FLASK_SECRET_KEY` | A random signing key for admin sessions and CSRF tokens | admin |
+
+### Bootstrap variables
+
+`terraform/bootstrap/terraform.tfvars` (gitignored) sets `admin_email` and `billing_account_id`. The other variables, including the project, region and monthly budget, have defaults in `terraform/bootstrap/variables.tf`.
+
+### GitHub repository variables
+
+`GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_DEPLOY_SERVICE_ACCOUNT`, `GCP_NOTIFICATION_CHANNEL` and `ADMIN_EMAILS`. The first three come from bootstrap outputs; [the bootstrap README](terraform/bootstrap/README.md#github) has the commands.
+
+`ADMIN_EMAILS` is the app's own allowlist, checked after IAP, and must include the bootstrap's `admin_email`. Adding an address to it doesn't by itself let that person in: they also need the IAP role (`roles/iap.httpsResourceAccessor`, which the bootstrap grants to `admin_email` only) and, while the OAuth app is External and in testing, a place on its test-user list.
+
+### Settings
+
+Edited on the admin **Settings** page and stored in Firestore (`config/settings`). Changes take effect at the next tick, with no deploy.
+
+| Setting | Default |
+|---|---|
+| Fans on above | 100 °F |
+| Fans off below (in between, they stay as they are) | 90 °F |
+| Time zone | `America/New_York` |
+| Temperature control hours (cycles run at any hour) | 06:00 to 23:00 |
+| Air-circulation cycle | every 60 minutes, at :05, for 2 minutes |
+| A reading is stale after | 20 minutes |
+| Fetch a new reading every | 3 minutes |
+| Resend the current state every | 30 minutes |
+| IFTTT events | `start_greenhouse_fans`, `stop_greenhouse_fans` |
+
+The four switches and the linked sensor are set from the dashboard and the **Sensors** page.
+
+### Service environment
+
+Terraform sets every environment variable the services need (`terraform/run.tf`); none are edited by hand. A service that is missing one fails at startup.
+
+## Set up
+
+The Terraform and the CI workflow are written for the `greenhouse-alerter` project, so there are two cases.
+
+### This deployment
+
+It is already set up: the bootstrap was applied on 2026-10-18, its state is in the `greenhouse-alerter-tfstate` bucket, all four secrets have values, and the GitHub variables are set. Nothing is needed before a deploy.
+
+- To change the bootstrap, run `terraform plan` and `terraform apply` from `terraform/bootstrap/` (see "Applying changes" in [its README](terraform/bootstrap/README.md)).
+- Don't add a secret version unless you mean to change the credential. The services read the latest version at their next start.
+
+### A new project
+
+This isn't a turnkey install. The steps below include editing the Terraform and the workflow, and they haven't been run end to end on a second project.
+
+`PROJECT` stands for the new project's ID in every command. The commands in the bootstrap README name `greenhouse-alerter`; don't copy them unchanged.
+
+1. Set up SensorPush and IFTTT as described under [Accounts and hardware](#accounts-and-hardware).
+2. Point the code at the new project:
+   - `terraform/bootstrap/variables.tf`: the defaults for `project_id`, `project_number` and `github_repository_id`.
+   - `terraform/variables.tf`: the defaults for `project_id` and `project_number`.
+   - `terraform/bootstrap/backend.tf` and `terraform/versions.tf`: the state bucket, `PROJECT-tfstate`. The bootstrap derives the bucket's name from the project ID.
+   - `.github/workflows/ci.yml`: `PROJECT_ID` and `IMAGE`.
+3. Remove the `import` block from `terraform/bootstrap/secrets.tf`. It adopts three secrets that exist only in the original project; without it, Terraform creates all four containers.
+4. Copy `terraform/bootstrap/terraform.tfvars.example` to `terraform.tfvars` and fill in `admin_email` and `billing_account_id`.
+5. Apply the bootstrap with local state, then move the state into the bucket it created:
+
+   ```sh
+   cd terraform/bootstrap
+   mv backend.tf backend.tf.next
+   terraform init
+   terraform plan
+   terraform apply
+   mv backend.tf.next backend.tf
+   terraform init -migrate-state
+   terraform plan    # expect "No changes"
+   ```
+
+6. Add a first value to each secret that has none. Check before adding:
+
+   ```sh
+   gcloud secrets versions list SENSORPUSH_USER --project PROJECT
+   ```
+
+   For `SENSORPUSH_USER`, `SENSORPUSH_PASSWORD` and `IFTTT_KEY`, read the value from a prompt so it stays out of the shell history:
+
+   ```sh
+   read -rs VALUE
+   printf %s "$VALUE" | gcloud secrets versions add SENSORPUSH_USER --data-file=- --project PROJECT
+   unset VALUE
+   ```
+
+   Generate `FLASK_SECRET_KEY`:
+
+   ```sh
+   openssl rand -base64 48 | tr -d '\n' | \
+     gcloud secrets versions add FLASK_SECRET_KEY --data-file=- --project PROJECT
+   ```
+
+7. Create the IAP service agent, which the main configuration grants access to the admin service:
+
+   ```sh
+   gcloud beta services identity create --service=iap.googleapis.com --project PROJECT
+   ```
+
+   Then, if the project has no organization, do the Console step in [the bootstrap README](terraform/bootstrap/README.md#manual-console-step-no-api-exists-for-it) and check it with `gcloud iap settings get --project PROJECT --resource-type=iap_web`.
+8. Set the [GitHub repository variables](#github-repository-variables), running `terraform output` in `terraform/bootstrap/`.
+9. Push to `main`. CI deploys both services, the scheduler job, the alerts and the dashboard.
+10. Follow [Go live](#go-live), adding `--project PROJECT` to its `gcloud` command.
+
 ## Development
 
 Requires Python 3.12+.
@@ -61,10 +226,21 @@ pip-compile --generate-hashes --strip-extras --allow-unsafe -o requirements.txt 
 pip-compile --generate-hashes --strip-extras --allow-unsafe -o requirements-dev.txt requirements-dev.in
 ```
 
-## Infrastructure and deploys
+## Deploy
 
 - `terraform/bootstrap/` holds the one-time privileged setup, applied by a project owner (see its README).
 - `terraform/` holds the services, the scheduler job and the alerts. CI applies it on every push to `main`: it builds the image, pushes it, and deploys it by digest. It authenticates keyless, through Workload Identity Federation. The deploy job stays skipped until the bootstrap's repository variables are set.
+
+In the workflow (`.github/workflows/ci.yml`), the `deploy` job runs on a push to `main`, after the `test`, `firestore`, `image` and `terraform` jobs pass. It deploys to the GitHub `production` environment. Whether a deploy waits for approval is a setting on that environment; as of 2026-12-13 it has no protection rules, so merging to `main` deploys.
+
+To find the admin address from a fresh checkout:
+
+```sh
+terraform -chdir=terraform init
+terraform -chdir=terraform output admin_url
+```
+
+To roll back, redeploy an earlier image digest; see [Resume](#resume).
 
 ## Runbooks
 
