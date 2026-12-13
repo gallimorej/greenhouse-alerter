@@ -54,7 +54,7 @@
       {{ coordinate("latitude", "Latitude (°)", c.latitude, -90, 90, "Decimal degrees, north positive. Needed for sunrise or sunset.") }}
       {{ coordinate("longitude", "Longitude (°)", c.longitude, -180, 180, "Decimal degrees, east positive (the Americas are negative).") }}
     </div>
-    <p class="muted">Outside these hours temperature control is off; cycles still run. If the start isn't before the stop on a given day, the hours run overnight to the next day's stop.</p>
+    <p class="muted">Outside these hours temperature control is off; cycles still run. If the stop is earlier than the start on a given day, the hours run overnight to the next day's stop.</p>
     {% if today %}
       <p class="muted">With the saved settings, the hours that start today: {% if today.empty %}none{% else %}{{ today.text }}{% endif %}.{% for note in today.notes %} {{ note }}{% endfor %}</p>
     {% endif %}

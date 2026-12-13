@@ -1,20 +1,39 @@
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from greenhouse.sun import NORMAL, POLAR_DAY, POLAR_NIGHT, sun_times
+from greenhouse import sun
+from greenhouse.sun import SUNRISE, SUNSET, daylight
 
 WASHINGTON = (38.9072, -77.0369, "America/New_York")
 LONDON = (51.5074, -0.1278, "Europe/London")
 SYDNEY = (-33.8688, 151.2093, "Australia/Sydney")
 QUITO = (-0.1807, -78.4678, "America/Guayaquil")
-REYKJAVIK = (64.1466, -21.9426, "Atlantic/Reykjavik")
 LONGYEARBYEN = (78.2232, 15.6267, "Arctic/Longyearbyen")
-TOLERANCE = timedelta(minutes=2)
-
-
 TROMSO = (69.6492, 18.9553, "Europe/Oslo")
+UTC = timezone.utc
+TOLERANCE = timedelta(minutes=2)
+# Around the start and end of polar day the sun skims the horizon at midnight, so a small error in
+# its height moves the crossing by minutes. These events are held to four minutes, not two.
+GRAZING_TOLERANCE = timedelta(minutes=4)
+
+
+def local_day(place, day):
+    """The events of a local calendar date, as [(local datetime, kind)]."""
+    latitude, longitude, zone = place
+    zone = ZoneInfo(zone)
+    start = datetime(*day, tzinfo=zone)
+    result = daylight(start, start + timedelta(days=1), latitude, longitude)
+    return [(instant.astimezone(zone), kind) for instant, kind in result.events], result.up_at_start
+
+
+def assert_events(place, day, expected, tolerance):
+    events, _ = local_day(place, day)
+    zone = ZoneInfo(place[2])
+    assert [kind for _, kind in events] == [kind for kind, _, _ in expected]
+    for (when, _), (_, hour, minute) in zip(events, expected):
+        assert abs(when - datetime(*day, hour, minute, tzinfo=zone)) <= tolerance
 
 
 # Sunrise and sunset as published in timeanddate.com's monthly tables, local time to the minute:
@@ -34,88 +53,105 @@ TROMSO = (69.6492, 18.9553, "Europe/Oslo")
     ],
 )
 def test_matches_published_times(place, day, sunrise, sunset):
-    latitude, longitude, zone = place
-    zone = ZoneInfo(zone)
-    # Sydney's events for a local date belong to the previous UTC calculation date.
-    for calculation in (date(*day) - timedelta(days=1), date(*day)):
-        times = sun_times(calculation, latitude, longitude)
-        if times.sunrise.astimezone(zone).date() == date(*day):
-            break
-    assert times.condition == NORMAL
-    assert abs(times.sunrise.astimezone(zone) - datetime(*day, *sunrise, tzinfo=zone)) <= TOLERANCE
-    assert abs(times.sunset.astimezone(zone) - datetime(*day, *sunset, tzinfo=zone)) <= TOLERANCE
+    assert_events(place, day, [(SUNRISE, *sunrise), (SUNSET, *sunset)], TOLERANCE)
 
 
-# Around the start and end of polar day the sun skims the horizon at midnight, so a small error in
-# its height moves the crossing by minutes. These events are held to four minutes, not two.
-GRAZING_TOLERANCE = timedelta(minutes=4)
+# Tromsø, from https://www.timeanddate.com/sun/norway/tromso?month=<5 or 7>&year=2026 (read
+# 2026-12-13). Polar day runs from May 19 through July 25; the days either side have a sunset and a
+# sunrise minutes apart around midnight, and July 27 has two sunsets.
+@pytest.mark.parametrize(
+    "day, expected",
+    [
+        ((2026, 5, 15), [(SUNRISE, 1, 43), (SUNSET, 23, 48)]),
+        ((2026, 5, 16), [(SUNRISE, 1, 32)]),
+        ((2026, 5, 17), [(SUNSET, 0, 2), (SUNRISE, 1, 17)]),
+        ((2026, 5, 18), [(SUNSET, 0, 27), (SUNRISE, 0, 52)]),
+        ((2026, 5, 19), []),
+        ((2026, 7, 25), []),
+        ((2026, 7, 26), [(SUNSET, 0, 36), (SUNRISE, 1, 6)]),
+        ((2026, 7, 27), [(SUNSET, 0, 12), (SUNRISE, 1, 29), (SUNSET, 23, 58)]),
+        ((2026, 7, 28), [(SUNRISE, 1, 43), (SUNSET, 23, 47)]),
+    ],
+)
+def test_matches_published_times_as_polar_day_starts_and_ends(day, expected):
+    assert_events(TROMSO, day, expected, GRAZING_TOLERANCE)
 
 
-def near(event, *local):
-    zone = ZoneInfo(TROMSO[2])
-    return event is not None and abs(event.astimezone(zone) - datetime(*local, tzinfo=zone)) <= GRAZING_TOLERANCE
-
-
-def test_the_last_sunrise_before_polar_day_is_found():
-    # Tromsø, from https://www.timeanddate.com/sun/norway/tromso?month=5&year=2026 (read 2026-12-13):
-    # May 17 sunrise 01:17; May 18 sunset 00:27 then sunrise 00:52; up all day from May 19. At noon on
-    # May 18 the sun's position alone says it never sets, yet it rose 25 minutes after setting.
-    latitude, longitude, _ = TROMSO
-    may_17 = sun_times(date(2026, 5, 17), latitude, longitude)
-    assert may_17.condition == NORMAL
-    assert near(may_17.sunrise, 2026, 5, 17, 1, 17) and near(may_17.sunset, 2026, 5, 18, 0, 27)
-    may_18 = sun_times(date(2026, 5, 18), latitude, longitude)
-    assert near(may_18.sunrise, 2026, 5, 18, 0, 52)
-    assert (may_18.sunset, may_18.condition) == (None, POLAR_DAY)
-    may_19 = sun_times(date(2026, 5, 19), latitude, longitude)
-    assert (may_19.sunrise, may_19.sunset, may_19.condition) == (None, None, POLAR_DAY)
-
-
-def test_the_first_sunset_after_polar_day_is_found():
-    # Same source, month=7: up all day through July 25; July 26 sunset 00:36 then sunrise 01:06;
-    # July 27 sunset 00:12, sunrise 01:29, sunset 23:58.
-    latitude, longitude, _ = TROMSO
-    july_24 = sun_times(date(2026, 7, 24), latitude, longitude)
-    assert (july_24.sunrise, july_24.sunset, july_24.condition) == (None, None, POLAR_DAY)
-    july_25 = sun_times(date(2026, 7, 25), latitude, longitude)
-    assert july_25.sunrise is None and near(july_25.sunset, 2026, 7, 26, 0, 36)
-    july_26 = sun_times(date(2026, 7, 26), latitude, longitude)
-    assert near(july_26.sunrise, 2026, 7, 26, 1, 6) and near(july_26.sunset, 2026, 7, 27, 0, 12)
-    july_27 = sun_times(date(2026, 7, 27), latitude, longitude)
-    assert near(july_27.sunrise, 2026, 7, 27, 1, 29) and near(july_27.sunset, 2026, 7, 27, 23, 58)
-
-
-def test_events_are_utc_and_surround_solar_noon():
-    times = sun_times(date(2026, 7, 15), *WASHINGTON[:2])
-    assert times.sunrise.utcoffset() == timedelta(0) and times.sunset.utcoffset() == timedelta(0)
-    assert times.sunrise < datetime(2026, 7, 15, 17, 14, tzinfo=ZoneInfo("UTC")) < times.sunset
-
-
-def test_a_sunset_can_fall_after_local_midnight():
-    latitude, longitude, zone = REYKJAVIK
-    times = sun_times(date(2026, 6, 21), latitude, longitude)
-    assert times.sunset.astimezone(ZoneInfo(zone)).date() == date(2026, 6, 22)
-
-
-@pytest.mark.parametrize("day, condition", [((2026, 6, 21), POLAR_DAY), ((2026, 12, 21), POLAR_NIGHT)])
-def test_polar_day_and_night_have_no_events(day, condition):
-    times = sun_times(date(*day), *LONGYEARBYEN[:2])
-    assert (times.sunrise, times.sunset, times.condition) == (None, None, condition)
+@pytest.mark.parametrize("day, up", [((2026, 6, 21), True), ((2026, 12, 21), False)])
+def test_polar_day_and_night_have_no_events(day, up):
+    assert local_day(LONGYEARBYEN, day) == ([], up)
+    assert local_day(TROMSO, (2026, 5, 19)) == ([], True)
 
 
 def test_southern_polar_seasons_are_reversed():
-    assert sun_times(date(2026, 12, 21), -78.0, 166.0).condition == POLAR_DAY
-    assert sun_times(date(2026, 6, 21), -78.0, 166.0).condition == POLAR_NIGHT
+    mcmurdo = (-77.85, 166.67, "Antarctica/McMurdo")
+    assert local_day(mcmurdo, (2026, 12, 21)) == ([], True)
+    assert local_day(mcmurdo, (2026, 6, 21)) == ([], False)
+
+
+def test_events_are_utc_in_order_and_inside_the_span():
+    start, end = datetime(2026, 7, 14, 0, 0, tzinfo=UTC), datetime(2026, 7, 16, 12, 0, tzinfo=UTC)
+    result = daylight(start, end, *WASHINGTON[:2])
+    assert [kind for _, kind in result.events] == [SUNSET, SUNRISE, SUNSET, SUNRISE, SUNSET, SUNRISE]
+    instants = [instant for instant, _ in result.events]
+    assert instants == sorted(instants) and all(start <= i < end for i in instants)
+    assert all(i.utcoffset() == timedelta(0) for i in instants)
+    assert result.up_at_start is True  # 20:00 the evening before in Washington
+
+
+def test_the_span_can_be_given_in_any_zone():
+    zone = ZoneInfo("America/New_York")
+    start = datetime(2026, 7, 15, tzinfo=zone)
+    assert daylight(start, start + timedelta(days=1), *WASHINGTON[:2]) == daylight(
+        start.astimezone(UTC), (start + timedelta(days=1)).astimezone(UTC), *WASHINGTON[:2])
+
+
+@pytest.mark.parametrize("cut_minutes", [1, 90, 577, 1234, 2000])
+def test_adjacent_spans_share_no_event_and_lose_none(cut_minutes):
+    start, end = datetime(2026, 7, 14, 0, 0, tzinfo=UTC), datetime(2026, 7, 16, 0, 0, tzinfo=UTC)
+    cut = start + timedelta(minutes=cut_minutes)
+    whole = daylight(start, end, *WASHINGTON[:2]).events
+    parts = daylight(start, cut, *WASHINGTON[:2]).events + daylight(cut, end, *WASHINGTON[:2]).events
+    assert [kind for _, kind in parts] == [kind for _, kind in whole]
+    assert all(abs(a - b) <= timedelta(seconds=2) for (a, _), (b, _) in zip(parts, whole))
+
+
+@pytest.mark.parametrize(
+    "up_between, expected",
+    [
+        ((13, 14), [(13, SUNRISE), (14, SUNSET)]),  # a sunrise after noon
+        ((2, 11), [(2, SUNRISE), (11, SUNSET)]),    # a sunset before noon
+        ((0, 11), [(11, SUNSET)]),
+        ((23, 24), [(23, SUNRISE)]),
+    ],
+)
+def test_events_are_classed_by_direction_not_by_the_time_of_day(monkeypatch, up_between, expected):
+    first, last = up_between
+
+    def is_up(when, latitude, longitude):
+        return first <= when.hour + when.minute / 60 + when.second / 3600 < last
+
+    monkeypatch.setattr(sun, "_is_up", is_up)
+    start = datetime(2026, 7, 15, tzinfo=UTC)
+    result = daylight(start, start + timedelta(days=1), 0, 0)
+    assert [(round((i - start).total_seconds() / 3600), kind) for i, kind in result.events] == expected
 
 
 @pytest.mark.parametrize("latitude", [90, -90])
 def test_the_poles_do_not_divide_by_zero(latitude):
-    assert sun_times(date(2026, 6, 21), latitude, 0).condition in (POLAR_DAY, POLAR_NIGHT)
+    start = datetime(2026, 6, 21, tzinfo=UTC)
+    assert daylight(start, start + timedelta(days=1), latitude, 0).events == ()
 
 
 @pytest.mark.parametrize(
     "latitude, longitude", [(91, 0), (-91, 0), (0, 181), (0, -181), (float("nan"), 0), (0, float("inf"))]
 )
 def test_rejects_impossible_locations(latitude, longitude):
+    start = datetime(2026, 6, 21, tzinfo=UTC)
     with pytest.raises(ValueError):
-        sun_times(date(2026, 6, 21), latitude, longitude)
+        daylight(start, start + timedelta(days=1), latitude, longitude)
+
+
+def test_rejects_naive_times():
+    with pytest.raises(ValueError):
+        daylight(datetime(2026, 6, 21), datetime(2026, 6, 22), 0, 0)

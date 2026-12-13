@@ -40,10 +40,11 @@ MAX_CLOCK_SKEW = timedelta(minutes=2)
 
 # Sources for the two ends of the active hours.
 FIXED = "fixed"
-SUNRISE = "sunrise"
-SUNSET = "sunset"
+SUNRISE = sun.SUNRISE
+SUNSET = sun.SUNSET
 
-SunTimesFn = Callable[[date, float, float], sun.SunTimes]
+# sun.daylight, or a stand-in for tests: (start, end, latitude, longitude) -> sun.Daylight.
+DaylightFn = Callable[[datetime, datetime, float, float], sun.Daylight]
 
 
 @dataclass(frozen=True)
@@ -190,60 +191,70 @@ def _round_to_minute(when: datetime) -> datetime:
     return when.replace(second=0, microsecond=0)
 
 
-def _sun_event(day: date, kind: str, settings: Settings, zone: ZoneInfo, sun_times: SunTimesFn):
-    """(instant, None) for the sunrise or sunset whose local date is ``day``, or (None, why not)."""
-    condition = sun.NORMAL
+def _sun_events(day: date, kind: str, settings: Settings, zone: ZoneInfo, daylight: DaylightFn):
+    """(the sunrises or sunsets on local date ``day`` in order, None), or ([], why there are none).
+
+    Each is rounded to the nearest minute, as almanacs publish it. A date can have two, around the
+    start or end of polar day.
+    """
+    midnight = datetime.combine(day, time(0), tzinfo=zone)
+    next_midnight = datetime.combine(day + timedelta(days=1), time(0), tzinfo=zone)
+    margin = timedelta(minutes=1)  # an event seconds outside the date can round into it
     try:
-        # A calculation date is a UTC date, and its events can land up to two local dates away:
-        # local ``day`` spans UTC from 10:00 the day before (UTC+14) to 12:00 the day after (UTC-12),
-        # an event is within 12 hours of its solar noon, and solar noon is within about 12.5 hours of
-        # 12:00 UTC on its calculation date.
-        for offset in (0, -1, 1, -2, 2):
-            times = sun_times(day + timedelta(days=offset), settings.latitude, settings.longitude)
-            if offset == 0:
-                condition = times.condition
-            event = times.sunrise if kind == SUNRISE else times.sunset
-            if event is None:
-                continue
-            event = _round_to_minute(event)
-            if event.astimezone(zone).date() == day:
-                return event, None
+        result = daylight(_utc(midnight) - margin, _utc(next_midnight) + margin, settings.latitude, settings.longitude)
+        found = []
+        for instant, event in result.events:
+            rounded = _round_to_minute(instant)
+            if event == kind and rounded.astimezone(zone).date() == day and rounded not in found:
+                found.append(rounded)
     except (ArithmeticError, ValueError, TypeError) as exc:
-        return None, f"{kind} couldn't be calculated ({type(exc).__name__})"
+        return [], f"{kind} couldn't be calculated ({type(exc).__name__})"
+    if found:
+        return found, None
     on = f"{day:%b} {day.day}"
-    if condition == sun.POLAR_DAY:
-        return None, f"the sun doesn't set on {on} at this latitude"
-    if condition == sun.POLAR_NIGHT:
-        return None, f"the sun doesn't rise on {on} at this latitude"
-    return None, f"there is no {kind} on {on} at this location"
+    if result.events:
+        return [], f"there is no {kind} on {on} at this location"
+    if result.up_at_start:
+        return [], f"the sun doesn't set on {on} at this latitude"
+    return [], f"the sun doesn't rise on {on} at this latitude"
 
 
-def _boundary(day: date, source: str, fallback: time, settings: Settings, zone: ZoneInfo, sun_times: SunTimesFn):
+def _boundary(
+    day: date,
+    source: str,
+    fallback: time,
+    settings: Settings,
+    zone: ZoneInfo,
+    daylight: DaylightFn,
+    not_before: datetime | None = None,
+):
     """(UTC instant, source used, note) for one end of the active hours on a local date.
 
     A fixed time is its first occurrence that day; one skipped by a clock change moves forward by the
-    gap. A sun event that doesn't happen that day gives way to the fallback time, with a note.
+    gap. A sun event is the first one that day, or the first at or after ``not_before`` if there is
+    one. A sun event that doesn't happen that day gives way to the fallback time, with a note.
     """
     note = None
     if source != FIXED:
-        event, why = _sun_event(day, source, settings, zone, sun_times)
-        if event is not None:
-            return event, source, None
+        events, why = _sun_events(day, source, settings, zone, daylight)
+        if events:
+            later = [event for event in events if not_before is None or event >= not_before]
+            return (later or events)[0], source, None
         note = f"No {source}: {why}. Using the fallback time {fallback:%H:%M}."
     return _utc(datetime.combine(day, fallback, tzinfo=zone)), FIXED, note
 
 
-def _window_starting(day: date, settings: Settings, zone: ZoneInfo, sun_times: SunTimesFn) -> ActiveWindow:
+def _window_starting(day: date, settings: Settings, zone: ZoneInfo, daylight: DaylightFn) -> ActiveWindow:
     """The active hours that start on local date ``day``.
 
-    If that day's end isn't after its start, the window runs overnight to the *next* day's end. Only
-    the start day's own two ends decide that.
+    The stop is that day's, at or after the start. If the day's stop is earlier than the start, the
+    window runs overnight to the *next* day's stop. Only the start day's own two ends decide that.
     """
     start, start_source, start_note = _boundary(
-        day, settings.active_start_source, settings.active_start, settings, zone, sun_times
+        day, settings.active_start_source, settings.active_start, settings, zone, daylight
     )
     end, end_source, end_note = _boundary(
-        day, settings.active_end_source, settings.active_end, settings, zone, sun_times
+        day, settings.active_end_source, settings.active_end, settings, zone, daylight, not_before=start
     )
     notes = [n for n in (start_note, end_note) if n]
     empty = end == start
@@ -253,7 +264,7 @@ def _window_starting(day: date, settings: Settings, zone: ZoneInfo, sun_times: S
     elif end < start:
         # A fallback today can be what made the window run overnight, so today's note stays.
         end, end_source, next_note = _boundary(
-            day + timedelta(days=1), settings.active_end_source, settings.active_end, settings, zone, sun_times
+            day + timedelta(days=1), settings.active_end_source, settings.active_end, settings, zone, daylight
         )
         if end_note:
             notes.append("So the active hours run overnight to the next day's stop.")
@@ -270,7 +281,7 @@ def _window_starting(day: date, settings: Settings, zone: ZoneInfo, sun_times: S
 
 
 def active_window(
-    now: datetime, settings: Settings, sun_times: SunTimesFn | None = None
+    now: datetime, settings: Settings, daylight: DaylightFn | None = None
 ) -> tuple[ActiveWindow, bool]:
     """(the window to report, whether ``now`` is inside the active hours).
 
@@ -290,17 +301,17 @@ def active_window(
         if settings.active_start > settings.active_end and local.time() < settings.active_end:
             day -= timedelta(days=1)
         return window_starting(day, settings), in_active_hours(local, settings)
-    today = window_starting(local.date(), settings, sun_times)
-    yesterday = window_starting(local.date() - timedelta(days=1), settings, sun_times)
+    today = window_starting(local.date(), settings, daylight)
+    yesterday = window_starting(local.date() - timedelta(days=1), settings, daylight)
     window = yesterday if yesterday.contains(now) and not today.contains(now) else today
     return window, today.contains(now) or yesterday.contains(now)
 
 
-def window_starting(day: date, settings: Settings, sun_times: SunTimesFn | None = None) -> ActiveWindow:
+def window_starting(day: date, settings: Settings, daylight: DaylightFn | None = None) -> ActiveWindow:
     """The active hours that start on local date ``day``."""
     zone = ZoneInfo(settings.timezone)
     if settings.uses_sun:
-        return _window_starting(day, settings, zone, sun_times or sun.sun_times)
+        return _window_starting(day, settings, zone, daylight or sun.daylight)
     overnight = settings.active_start > settings.active_end
     return ActiveWindow(
         start=datetime.combine(day, settings.active_start, tzinfo=zone),
@@ -342,13 +353,13 @@ def decide(
     reading: Reading | None,
     state: ControllerState,
     override: Override | None = None,
-    sun_times: SunTimesFn | None = None,
+    daylight: DaylightFn | None = None,
 ) -> Decision:
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
     local = now.astimezone(ZoneInfo(settings.timezone))
     fresh = is_fresh(reading, now, settings.stale_after)
-    window, active = active_window(now, settings, sun_times)
+    window, active = active_window(now, settings, daylight)
     cycling = settings.cycles_enabled and in_cycle(local, settings)
     temperature_on = settings.temperature_control_enabled
 
