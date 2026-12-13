@@ -102,6 +102,64 @@ def test_parse_settings_field_errors(changes, field):
     assert new is None and field in errors
 
 
+SUN_FORM = SETTINGS_FORM | {
+    "active_start_source": "sunrise", "active_end_source": "sunset",
+    "latitude": "38.9072", "longitude": "-77.0369",
+}
+
+
+def test_parse_settings_without_the_new_fields_keeps_fixed_times():
+    new, errors = forms.parse_settings(MultiDict(SETTINGS_FORM), AppConfig())
+    c = new.controller
+    assert (c.active_start_source, c.active_end_source, c.latitude, c.longitude) == ("fixed", "fixed", None, None)
+
+
+def test_parse_settings_reads_sun_sources_and_location():
+    new, errors = forms.parse_settings(MultiDict(SUN_FORM), AppConfig())
+    c = new.controller
+    assert errors == {}
+    assert (c.active_start_source, c.active_end_source) == ("sunrise", "sunset")
+    assert (c.latitude, c.longitude) == (38.9072, -77.0369)
+    assert (c.active_start, c.active_end) == (time(6, 30), time(22, 0))  # kept as the fallbacks
+
+
+def test_parse_settings_allows_a_location_with_fixed_times_and_one_sun_end():
+    form = SUN_FORM | {"active_start_source": "fixed"}
+    new, errors = forms.parse_settings(MultiDict(form), AppConfig())
+    assert errors == {} and new.controller.active_end_source == "sunset"
+    new, errors = forms.parse_settings(MultiDict(SUN_FORM | {"active_start_source": "fixed", "active_end_source": "fixed"}), AppConfig())
+    assert errors == {} and new.controller.latitude == 38.9072
+
+
+@pytest.mark.parametrize(
+    "changes, fields",
+    [
+        ({"latitude": "", "longitude": ""}, {"active_start_source", "active_end_source"}),
+        ({"latitude": "", "longitude": "", "active_end_source": "fixed"}, {"active_start_source"}),
+        ({"latitude": ""}, {"latitude"}),
+        ({"longitude": "  "}, {"longitude"}),
+        ({"latitude": "91"}, {"latitude"}),
+        ({"longitude": "-181"}, {"longitude"}),
+        ({"latitude": "north"}, {"latitude"}),
+        ({"longitude": "nan"}, {"longitude"}),
+        ({"active_start_source": "sunset"}, {"active_start_source"}),
+        ({"active_end_source": "sunrise"}, {"active_end_source"}),
+        ({"active_end_source": "dusk"}, {"active_end_source"}),
+        ({"active_end": "06:30"}, {"active_end"}),  # equal fallback times
+    ],
+)
+def test_parse_settings_window_errors(changes, fields):
+    new, errors = forms.parse_settings(MultiDict(SUN_FORM | changes), AppConfig())
+    assert new is None and set(errors) == fields
+    assert all(errors.values())
+
+
+def test_settings_diff_lists_window_changes():
+    new, _ = forms.parse_settings(MultiDict(SUN_FORM), AppConfig())
+    diff = forms.settings_diff(AppConfig(), new)
+    assert diff["active_start_source"] == ["fixed", "sunrise"] and diff["latitude"] == [None, 38.9072]
+
+
 @pytest.mark.parametrize(
     "changes", [{"high_f": "85", "low_f": "90"}, {"cycle_interval_minutes": "7"}, {"timezone": "Nowhere/Land"}]
 )
@@ -179,6 +237,40 @@ def test_no_next_cycle_when_cycles_are_off():
 def test_settings_page_renders_current_values(admin):
     page = admin.get("/admin/settings", headers=ADMIN).get_data(as_text=True)
     assert 'name="high_f" type="number" value="100.0"' in page
+
+
+def test_settings_page_offers_sources_and_an_optional_location(admin):
+    page = admin.get("/admin/settings", headers=ADMIN).get_data(as_text=True)
+    assert '<option value="fixed" selected>At a fixed time</option>' in page
+    assert '<option value="sunrise">At sunrise</option>' in page
+    assert '<option value="sunset">At sunset</option>' in page
+    latitude = re.search(r'<input name="latitude"[^>]*>', page).group(0)
+    assert 'step="any"' in latitude and 'value=""' in latitude and "required" not in latitude
+    assert "With the saved settings: 06:00 (fixed time) – 23:00 (fixed time)." in page
+
+
+def test_save_sun_window_then_page_shows_todays_resolved_hours(admin, store):
+    assert post(admin, "/admin/settings", SUN_FORM).status_code == 302
+    c = store.get_config().controller
+    assert (c.active_start_source, c.active_end_source, c.latitude) == ("sunrise", "sunset", 38.9072)
+    page = admin.get("/admin/settings", headers=ADMIN).get_data(as_text=True)
+    assert '<option value="sunrise" selected>At sunrise</option>' in page
+    assert '<option value="sunset" selected>At sunset</option>' in page
+    assert 'value="38.9072"' in page and 'value="-77.0369"' in page
+    assert "With the saved settings: 05:55 (sunrise) – 20:33 (sunset)." in page
+
+
+def test_rejected_sun_window_redisplays_what_was_submitted(admin, store):
+    resp = post(admin, "/admin/settings", SUN_FORM | {"longitude": ""})
+    assert resp.status_code == 400
+    page = resp.get_data(as_text=True)
+    assert "Enter the longitude too, or clear the latitude." in page
+    assert '<option value="sunrise" selected>At sunrise</option>' in page and 'value="38.9072"' in page
+    assert store.get_config().controller.active_start_source == "fixed"
+
+    page = post(admin, "/admin/settings", SUN_FORM | {"latitude": "", "longitude": ""}).get_data(as_text=True)
+    assert "Set the greenhouse latitude and longitude to use sunrise." in page
+    assert "Set the greenhouse latitude and longitude to use sunset." in page
 
 
 def test_save_settings_updates_config_and_audits(admin, store):
@@ -290,6 +382,62 @@ def test_dashboard_says_when_cycles_are_off(admin, store, clock):
     )
     page = admin.get("/admin/", headers=ADMIN).get_data(as_text=True)
     assert "Scheduled cycles are off" in page and "Next scheduled cycle" not in page
+
+
+def window_status(**changes):
+    return {
+        "start": datetime(2026, 7, 15, 5, 55, tzinfo=NY), "end": datetime(2026, 7, 15, 22, 0, tzinfo=NY),
+        "start_source": "sunrise", "end_source": "fixed", "notes": [], "empty": False,
+        "timezone": "America/New_York",
+    } | changes
+
+
+def tick_status(clock, **changes):
+    return {"updated_at": clock(), "desired_on": False, "reason": "below the low threshold",
+            "sensor_fresh": True, "active_window": window_status(**changes)}
+
+
+def test_dashboard_shows_the_last_ticks_active_hours_and_sources(admin, store, clock):
+    store.docs[STATUS] = tick_status(clock)
+    page = admin.get("/admin/", headers=ADMIN).get_data(as_text=True)
+    assert "Last tick's active hours: 05:55 (sunrise) – 22:00 (fixed time)</p>" in page
+    assert "Active hours:" not in page
+
+
+def test_dashboard_dates_an_overnight_end_and_names_a_changed_zone(admin, store, clock):
+    store.docs[STATUS] = tick_status(
+        clock, end=datetime(2026, 7, 16, 9, 0, tzinfo=timezone.utc), timezone="Europe/London")
+    page = admin.get("/admin/", headers=ADMIN).get_data(as_text=True)
+    assert "10:55 (sunrise) – 10:00 Jul 16 (fixed time) · Europe/London" in page
+
+
+def test_dashboard_warns_about_a_fallback(admin, store, clock):
+    note = "No sunrise: the sun doesn't rise on Dec 21 at this latitude. Using the fallback time 06:00."
+    store.docs[STATUS] = tick_status(clock, start_source="fixed", notes=[note])
+    page = admin.get("/admin/", headers=ADMIN).get_data(as_text=True)
+    assert "Active hours: No sunrise: the sun doesn&#39;t rise on Dec 21" in page
+    assert "(fixed time) – 22:00 (fixed time)" in page
+
+
+def test_dashboard_says_when_there_are_no_active_hours(admin, store, clock):
+    store.docs[STATUS] = tick_status(clock, empty=True, notes=["The active hours start and end at the same minute on Jul 15, so there are none."])
+    page = admin.get("/admin/", headers=ADMIN).get_data(as_text=True)
+    assert "Last tick's active hours: none" in page and "so there are none." in page
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        {"desired_on": False, "reason": "outside active hours", "sensor_fresh": True},  # written before this
+        {"paused": True},
+        {"desired_on": False, "reason": "x", "sensor_fresh": True, "active_window": {"start": "soon"}},
+        {"desired_on": False, "reason": "x", "sensor_fresh": True, "active_window": None},
+    ],
+)
+def test_dashboard_skips_the_window_for_statuses_without_one(admin, store, clock, status):
+    store.docs[STATUS] = status | {"updated_at": clock()}
+    resp = admin.get("/admin/", headers=ADMIN)
+    assert resp.status_code == 200 and "Last tick's active hours" not in resp.get_data(as_text=True)
 
 
 def test_override_back_to_auto(admin, store, clock):

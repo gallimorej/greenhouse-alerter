@@ -78,6 +78,19 @@ def _reading_status(
     }
 
 
+def _window_detail(window: controller.ActiveWindow | None) -> dict:
+    """The active hours the decision used, for the tick's log line. No location."""
+    if window is None:
+        return {}
+    return {
+        "window_start": window.start.isoformat(),
+        "window_end": window.end.isoformat(),
+        "window_start_source": window.start_source,
+        "window_end_source": window.end_source,
+        "window_notes": list(window.notes),
+    }
+
+
 def _previous_reading(status: dict, sensor_id: str) -> tuple[Reading | None, str | None, datetime | None]:
     """The last tick's reading for this sensor, to reuse between fetches."""
     if status.get("sensor_id") != sensor_id or "sensor_fetched_at" not in status:
@@ -166,11 +179,15 @@ def _control(
         else:
             reading, error, fetched_at = _previous_reading(store.read_raw(STATUS) or {}, sensor_id)
 
+        # One clock read for the decision and its status record, so the two can't fall on either
+        # side of midnight or of an active-hours boundary.
+        planned_at = now()
+
         def decide(cfg, state, override):
-            return controller.decide(now(), cfg.controller, reading, state, override)
+            return controller.decide(planned_at, cfg.controller, reading, state, override)
 
         status = _reading_status(reading, sensor_id, error, fetched_at)
-        plan = store.tick_plan(tick_id, now(), decide, status)
+        plan = store.tick_plan(tick_id, planned_at, decide, status)
         detail = {
             "event": "tick",
             "tick_id": tick_id,
@@ -181,6 +198,7 @@ def _control(
             "sensor_fresh": plan.decision.sensor_fresh,
             "desired_on": plan.decision.desired_on,
             "reason": plan.decision.reason.value,
+            **_window_detail(plan.decision.window),
             "send_due": plan.check.should_send,
             "send_why": plan.check.why,
             "actuation_enabled": plan.config.actuation_enabled,

@@ -9,6 +9,7 @@ Rules, in precedence order:
 1. Temperature demand (hysteresis):
    a. Temperature control switched off: off.
    b. Outside active hours: off. Temperature control is off at night, even if the reading is stale.
+      Each end of the active hours is a fixed local time or a sun event (see ``active_window``).
    c. Inside active hours with no fresh reading: frozen at its previous value.
    d. Inside active hours with a fresh reading: on above ``high_f``, off below ``low_f``, otherwise
       unchanged.
@@ -24,15 +25,25 @@ The season switch (all control off) isn't a rule here: the worker doesn't call `
 the season is paused.
 """
 
+import math
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from enum import Enum
 from zoneinfo import ZoneInfo
 
+from greenhouse import sun
 from greenhouse.models import Reading
 
 # Readings stamped this far in the future are treated as clock skew, not as fresh data.
 MAX_CLOCK_SKEW = timedelta(minutes=2)
+
+# Sources for the two ends of the active hours.
+FIXED = "fixed"
+SUNRISE = "sunrise"
+SUNSET = "sunset"
+
+SunTimesFn = Callable[[date, float, float], sun.SunTimes]
 
 
 @dataclass(frozen=True)
@@ -40,9 +51,17 @@ class Settings:
     high_f: float = 100.0
     low_f: float = 90.0
     timezone: str = "America/New_York"
+    # With a sun source these two are the fallback for a day the sun event doesn't happen.
     active_start: time = time(6, 0)
     # Exclusive: with the default, 22:59 is the last active minute.
     active_end: time = time(23, 0)
+    # What each end of the active hours follows: FIXED (the time above), or SUNRISE for the start and
+    # SUNSET for the end. Documents saved before these existed load as FIXED.
+    active_start_source: str = FIXED
+    active_end_source: str = FIXED
+    # The greenhouse, in decimal degrees (north and east positive). Needed for a sun source.
+    latitude: float | None = None
+    longitude: float | None = None
     cycle_interval_minutes: int = 60
     cycle_offset_minutes: int = 5
     cycle_duration_minutes: int = 2
@@ -56,6 +75,20 @@ class Settings:
             raise ValueError("low_f must be below high_f")
         if self.active_start == self.active_end:
             raise ValueError("active hours must not be empty")
+        if self.active_start_source not in (FIXED, SUNRISE):
+            raise ValueError("active hours must start at a fixed time or at sunrise")
+        if self.active_end_source not in (FIXED, SUNSET):
+            raise ValueError("active hours must end at a fixed time or at sunset")
+        if (self.latitude is None) != (self.longitude is None):
+            raise ValueError("set both latitude and longitude, or neither")
+        if self.latitude is not None:
+            for name, value, limit in (("latitude", self.latitude, 90), ("longitude", self.longitude, 180)):
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                    raise ValueError(f"{name} must be a number")
+                if not -limit <= value <= limit:
+                    raise ValueError(f"{name} must be between -{limit} and {limit}")
+        elif self.uses_sun:
+            raise ValueError("sunrise and sunset need the greenhouse latitude and longitude")
         if self.cycle_interval_minutes <= 0 or 1440 % self.cycle_interval_minutes:
             raise ValueError("cycle_interval_minutes must evenly divide a day")
         if not 0 <= self.cycle_offset_minutes < self.cycle_interval_minutes:
@@ -65,6 +98,10 @@ class Settings:
         if self.stale_after <= timedelta(0):
             raise ValueError("stale_after must be positive")
         ZoneInfo(self.timezone)  # raises for an unknown zone
+
+    @property
+    def uses_sun(self) -> bool:
+        return self.active_start_source != FIXED or self.active_end_source != FIXED
 
 
 @dataclass(frozen=True)
@@ -94,6 +131,26 @@ class Reason(str, Enum):
 
 
 @dataclass(frozen=True)
+class ActiveWindow:
+    """The active hours a decision used, as dated instants in the settings' time zone.
+
+    A source is the one actually used: FIXED with a note when a sun event didn't happen that day.
+    """
+
+    start: datetime
+    end: datetime
+    start_source: str
+    end_source: str
+    notes: tuple[str, ...] = ()
+    # The two ends came out equal, so there are no active hours in this window.
+    empty: bool = False
+
+    def contains(self, now: datetime) -> bool:
+        # In UTC: comparing two datetimes in the same ZoneInfo ignores which repeat of an hour each is.
+        return not self.empty and _utc(self.start) <= _utc(now) < _utc(self.end)
+
+
+@dataclass(frozen=True)
 class Decision:
     # None means "send nothing": the controller has no basis for a command yet.
     desired_on: bool | None
@@ -102,6 +159,7 @@ class Decision:
     sensor_fresh: bool
     in_active_hours: bool
     in_cycle: bool
+    window: ActiveWindow | None = None
 
 
 def is_fresh(reading: Reading | None, now: datetime, stale_after: timedelta) -> bool:
@@ -118,6 +176,114 @@ def in_active_hours(local: datetime, settings: Settings) -> bool:
         return start <= t < end
     # The window wraps past midnight, e.g. 20:00-04:00.
     return t >= start or t < end
+
+
+def _utc(when: datetime) -> datetime:
+    return when.astimezone(timezone.utc)
+
+
+def _round_to_minute(when: datetime) -> datetime:
+    when = _utc(when) + timedelta(seconds=30)
+    return when.replace(second=0, microsecond=0)
+
+
+def _sun_event(day: date, kind: str, settings: Settings, zone: ZoneInfo, sun_times: SunTimesFn):
+    """(instant, None) for the sunrise or sunset whose local date is ``day``, or (None, why not)."""
+    condition = sun.NORMAL
+    try:
+        # A calculation date is a UTC date, and its events can land up to two local dates away:
+        # local ``day`` spans UTC from 10:00 the day before (UTC+14) to 12:00 the day after (UTC-12),
+        # an event is within 12 hours of its solar noon, and solar noon is within about 12.5 hours of
+        # 12:00 UTC on its calculation date.
+        for offset in (0, -1, 1, -2, 2):
+            times = sun_times(day + timedelta(days=offset), settings.latitude, settings.longitude)
+            if offset == 0:
+                condition = times.condition
+            event = times.sunrise if kind == SUNRISE else times.sunset
+            if event is None:
+                continue
+            event = _round_to_minute(event)
+            if event.astimezone(zone).date() == day:
+                return event, None
+    except (ArithmeticError, ValueError, TypeError) as exc:
+        return None, f"{kind} couldn't be calculated ({type(exc).__name__})"
+    on = f"{day:%b} {day.day}"
+    if condition == sun.POLAR_DAY:
+        return None, f"the sun doesn't set on {on} at this latitude"
+    if condition == sun.POLAR_NIGHT:
+        return None, f"the sun doesn't rise on {on} at this latitude"
+    return None, f"there is no {kind} on {on} at this location"
+
+
+def _boundary(day: date, source: str, fallback: time, settings: Settings, zone: ZoneInfo, sun_times: SunTimesFn):
+    """(UTC instant, source used, note) for one end of the active hours on a local date.
+
+    A fixed time is its first occurrence that day; one skipped by a clock change moves forward by the
+    gap. A sun event that doesn't happen that day gives way to the fallback time, with a note.
+    """
+    note = None
+    if source != FIXED:
+        event, why = _sun_event(day, source, settings, zone, sun_times)
+        if event is not None:
+            return event, source, None
+        note = f"No {source}: {why}. Using the fallback time {fallback:%H:%M}."
+    return _utc(datetime.combine(day, fallback, tzinfo=zone)), FIXED, note
+
+
+def _window_starting(day: date, settings: Settings, zone: ZoneInfo, sun_times: SunTimesFn) -> ActiveWindow:
+    """The active hours that start on local date ``day``.
+
+    If that day's end isn't after its start, the window runs overnight to the *next* day's end. Only
+    the start day's own two ends decide that.
+    """
+    start, start_source, start_note = _boundary(
+        day, settings.active_start_source, settings.active_start, settings, zone, sun_times
+    )
+    end, end_source, end_note = _boundary(
+        day, settings.active_end_source, settings.active_end, settings, zone, sun_times
+    )
+    notes = [n for n in (start_note, end_note) if n]
+    empty = end == start
+    if empty:
+        on = f"{day:%b} {day.day}"
+        notes.append(f"The active hours start and end at the same minute on {on}, so there are none.")
+    elif end < start:
+        end, end_source, end_note = _boundary(
+            day + timedelta(days=1), settings.active_end_source, settings.active_end, settings, zone, sun_times
+        )
+        notes = [n for n in (start_note, end_note) if n]
+    return ActiveWindow(
+        start=start.astimezone(zone),
+        end=end.astimezone(zone),
+        start_source=start_source,
+        end_source=end_source,
+        notes=tuple(notes),
+        empty=empty,
+    )
+
+
+def active_window(
+    now: datetime, settings: Settings, sun_times: SunTimesFn | None = None
+) -> tuple[ActiveWindow, bool]:
+    """(the window to report, whether ``now`` is inside the active hours).
+
+    The window is the one containing ``now`` (today's, if yesterday's also does), otherwise the one
+    that starts today.
+
+    With two fixed times the answer comes from ``in_active_hours``, on wall-clock time as it always
+    has, and the window is only for display. With a sun source the active hours are dated instants:
+    ``now`` is active when it's inside the window that started today or the one that started
+    yesterday (a window ends by the day after it starts). Start inclusive, end exclusive.
+    """
+    zone = ZoneInfo(settings.timezone)
+    local = now.astimezone(zone)
+    sun_times = sun_times or sun.sun_times
+    today = _window_starting(local.date(), settings, zone, sun_times)
+    yesterday = _window_starting(local.date() - timedelta(days=1), settings, zone, sun_times)
+    window = yesterday if yesterday.contains(now) and not today.contains(now) else today
+    if settings.uses_sun:
+        return window, today.contains(now) or yesterday.contains(now)
+    return window, in_active_hours(local, settings)
 
 
 def next_cycle_start(now: datetime, settings: Settings) -> datetime | None:
@@ -151,12 +317,13 @@ def decide(
     reading: Reading | None,
     state: ControllerState,
     override: Override | None = None,
+    sun_times: SunTimesFn | None = None,
 ) -> Decision:
     if now.tzinfo is None:
         raise ValueError("now must be timezone-aware")
     local = now.astimezone(ZoneInfo(settings.timezone))
     fresh = is_fresh(reading, now, settings.stale_after)
-    active = in_active_hours(local, settings)
+    window, active = active_window(now, settings, sun_times)
     cycling = settings.cycles_enabled and in_cycle(local, settings)
     temperature_on = settings.temperature_control_enabled
 
@@ -193,4 +360,5 @@ def decide(
         sensor_fresh=fresh,
         in_active_hours=active,
         in_cycle=cycling,
+        window=window,
     )

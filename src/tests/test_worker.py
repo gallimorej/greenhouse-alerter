@@ -84,6 +84,81 @@ def test_shadow_mode_sends_nothing_but_records_status(make):
     assert controller(store).last_command is None
 
 
+SUN_SETTINGS = Settings(
+    active_start_source="sunrise", active_end_source="sunset", latitude=38.9072, longitude=-77.0369)
+
+
+def test_status_and_log_record_the_window_and_its_sources(make):
+    store, sensors, fans, clock = make(temp=101, controller=SUN_SETTINGS)
+    result = tick(store, sensors, fans, clock)
+    assert result.outcome == "sent"
+    window = store.read_raw(STATUS)["active_window"]
+    assert window["start"] == utc(2026, 7, 15, 9, 55) and window["end"] == utc(2026, 7, 16, 0, 33)
+    assert (window["start_source"], window["end_source"]) == ("sunrise", "sunset")
+    assert (window["notes"], window["empty"], window["timezone"]) == ([], False, "America/New_York")
+    detail = result.detail
+    assert detail["window_start"] == "2026-07-15T05:55:00-04:00"
+    assert detail["window_end"] == "2026-07-15T20:33:00-04:00"
+    assert (detail["window_start_source"], detail["window_end_source"]) == ("sunrise", "sunset")
+    assert detail["window_notes"] == []
+    assert not any("latitude" in key or "longitude" in key for key in detail)
+
+
+def test_fixed_window_is_recorded_too(make):
+    store, sensors, fans, clock = make()
+    result = tick(store, sensors, fans, clock)
+    window = store.read_raw(STATUS)["active_window"]
+    assert (window["start_source"], window["end_source"]) == ("fixed", "fixed")
+    assert result.detail["window_start"] == "2026-07-15T06:00:00-04:00"
+    assert result.detail["window_end"] == "2026-07-15T23:00:00-04:00"
+
+
+def test_after_sunset_hot_fans_go_off_but_cycles_still_run(make):
+    store, sensors, fans, clock = make(temp=105, controller=SUN_SETTINGS)
+    tick(store, sensors, fans, clock)
+    assert fans.sent == [ON]
+    clock.t = utc(2026, 7, 16, 0, 33)  # 20:33, the sunset minute: exclusive
+    result = tick(store, sensors, fans, clock)
+    assert fans.sent == [ON, OFF] and result.detail["reason"] == "outside active hours"
+    clock.t = utc(2026, 7, 16, 1, 5)  # 21:05, a cycle minute
+    result = tick(store, sensors, fans, clock)
+    assert fans.sent == [ON, OFF, ON] and result.detail["reason"] == "scheduled cycle"
+
+
+def test_polar_fallback_note_rides_on_the_one_tick_record(make, caplog):
+    polar = Settings(timezone="Arctic/Longyearbyen", latitude=78.2232, longitude=15.6267,
+                     active_start_source="sunrise", active_end_source="sunset")
+    store, sensors, fans, clock = make(controller=polar)
+    with caplog.at_level("INFO", logger="greenhouse.worker"):
+        result = tick(store, sensors, fans, clock)
+    assert result.detail["window_notes"] == [
+        "No sunrise: the sun doesn't set on Jul 15 at this latitude. Using the fallback time 06:00.",
+        "No sunset: the sun doesn't set on Jul 15 at this latitude. Using the fallback time 23:00.",
+    ]
+    assert (result.detail["window_start_source"], result.detail["window_end_source"]) == ("fixed", "fixed")
+    assert store.read_raw(STATUS)["active_window"]["notes"] == result.detail["window_notes"]
+    ticks = [r for r in caplog.records if getattr(r, "json", {}).get("event") == "tick"]
+    assert len(ticks) == 1
+
+
+def test_decision_and_status_share_one_clock_read(make):
+    store, sensors, fans, clock = make()
+    reads = []
+
+    def ticking():
+        reads.append(clock.t)
+        clock.advance(seconds=3)
+        return reads[-1]
+
+    # Every clock read is three seconds later, and the reads straddle 23:00, the end of active hours.
+    clock.t = utc(2026, 7, 16, 2, 59, 50)
+    result = run_tick(store, sensors, fans, now=ticking)
+    status = store.read_raw(STATUS)
+    assert status["in_active_hours"] == (status["updated_at"] < utc(2026, 7, 16, 3, 0))
+    assert reads[0] < utc(2026, 7, 16, 3, 0) < reads[-1]
+    assert status["active_window"]["end"] == utc(2026, 7, 16, 3, 0) and result.outcome == "sent"
+
+
 def test_no_sensor_linked_never_calls_sensorpush_and_waits_for_baseline(make):
     store, sensors, fans, clock = make(sensor=None)
     clock.t = utc(2026, 7, 15, 16, 5)  # mid-cycle
@@ -440,7 +515,7 @@ def test_quick_resume_stays_out_of_sync_until_the_snooze_really_ends(make):
     snoozer = Snoozer(api, POLICIES)
     store.set_control_enabled(False, "jeff", clock())
     snoozer.reconcile(store, clock())
-    clock.advance(seconds=20)
+    clock.advance(seconds=3)
     store.set_control_enabled(True, "jeff", clock())
     assert snoozer.reconcile(store, clock()) is False
     assert config(store).alerts_in_sync is False and api.running(clock())

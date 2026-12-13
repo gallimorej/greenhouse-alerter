@@ -1,13 +1,19 @@
-from datetime import datetime, time, timedelta, timezone
+from dataclasses import replace
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
 
+from greenhouse import sun
 from greenhouse.controller import (
+    FIXED,
+    SUNRISE,
+    SUNSET,
     ControllerState,
     Override,
     Reason,
     Settings,
+    active_window,
     decide,
     in_active_hours,
     in_cycle,
@@ -258,3 +264,319 @@ def test_invalid_settings(kwargs):
 def test_custom_cycle_interval():
     s = Settings(cycle_interval_minutes=30, cycle_offset_minutes=10, cycle_duration_minutes=3)
     assert [m for m in range(60) if in_cycle(datetime(2026, 7, 15, 12, m), s)] == [10, 11, 12, 40, 41, 42]
+
+
+# --- Sun-based active hours ----------------------------------------------------------------------
+
+WASHINGTON = {"latitude": 38.9072, "longitude": -77.0369}
+SUN = Settings(active_start_source=SUNRISE, active_end_source=SUNSET, **WASHINGTON)
+UTC = timezone.utc
+
+
+def local(*args, zone=NY, fold=0):
+    return datetime(*args, tzinfo=zone, fold=fold)
+
+
+def fake_sun(table=None, default=(time(6, 0), time(20, 0)), zone=NY):
+    """Sun times by calculation date: a time of day on that local date, an instant, or None."""
+    def instant(day, value):
+        if value is None or isinstance(value, datetime):
+            return value
+        return datetime.combine(day, value, tzinfo=zone).astimezone(UTC)
+
+    def calculate(day, latitude, longitude):
+        rise, set_ = (table or {}).get(day, default)
+        return sun.SunTimes(instant(day, rise), instant(day, set_), sun.NORMAL)
+
+    return calculate
+
+
+def hhmm(window):
+    return window.start.strftime("%m-%d %H:%M"), window.end.strftime("%m-%d %H:%M")
+
+
+# On July 15, 2026 the sun rises in Washington at 05:55 and sets at 20:33 (to the nearest minute).
+@pytest.mark.parametrize(
+    "hour, minute, active",
+    [(5, 54, False), (5, 55, True), (12, 0, True), (20, 32, True), (20, 33, False), (23, 0, False)],
+)
+def test_sunrise_to_sunset_boundary_minutes(hour, minute, active):
+    window, is_active = active_window(at(hour, minute), SUN)
+    assert is_active is active
+    assert hhmm(window) == ("07-15 05:55", "07-15 20:33")
+    assert (window.start_source, window.end_source, window.notes) == (SUNRISE, SUNSET, ())
+
+
+def test_sunrise_to_fixed_time():
+    s = replace(SUN, active_end_source=FIXED, active_end=time(22, 0))
+    window, _ = active_window(at(12, 0), s)
+    assert hhmm(window) == ("07-15 05:55", "07-15 22:00")
+    assert (window.start_source, window.end_source) == (SUNRISE, FIXED)
+    assert [active_window(at(*t), s)[1] for t in ((5, 54), (5, 55), (21, 59), (22, 0))] == [
+        False, True, True, False]
+
+
+def test_fixed_time_to_sunset():
+    s = replace(SUN, active_start_source=FIXED, active_start=time(7, 0))
+    window, _ = active_window(at(12, 0), s)
+    assert hhmm(window) == ("07-15 07:00", "07-15 20:33")
+    assert (window.start_source, window.end_source) == (FIXED, SUNSET)
+    assert [active_window(at(*t), s)[1] for t in ((6, 59), (7, 0), (20, 32), (20, 33))] == [
+        False, True, True, False]
+
+
+def test_fixed_window_is_reported_with_its_dates():
+    window, is_active = active_window(at(12, 0), SETTINGS)
+    assert is_active and hhmm(window) == ("07-15 06:00", "07-15 23:00")
+    assert (window.start_source, window.end_source, window.notes) == (FIXED, FIXED, ())
+    overnight = Settings(active_start=time(20, 0), active_end=time(4, 0))
+    window, is_active = active_window(at(3, 0), overnight)
+    assert is_active and hhmm(window) == ("07-14 20:00", "07-15 04:00")
+    window, is_active = active_window(at(12, 0), overnight)
+    assert not is_active and hhmm(window) == ("07-15 20:00", "07-16 04:00")
+
+
+def test_a_mixed_window_whose_ends_cross_runs_overnight_to_the_next_sunset():
+    # In December the sun sets at 16:49, before an 18:00 start.
+    s = replace(SUN, active_start_source=FIXED, active_start=time(18, 0))
+    day = (2026, 12, 21)
+    window, is_active = active_window(at(12, 0, day), s)
+    assert is_active and hhmm(window) == ("12-20 18:00", "12-21 16:49")
+    assert active_window(at(16, 48, day), s)[1] is True
+    assert active_window(at(16, 49, day), s)[1] is False
+    assert active_window(at(17, 59, day), s)[1] is False
+    window, is_active = active_window(at(18, 0, day), s)
+    assert is_active and hhmm(window) == ("12-21 18:00", "12-22 16:50")
+
+
+def test_yesterdays_overnight_window_stays_open_when_today_no_longer_wraps():
+    # Sunrise moves from after the 06:30 stop to before it.
+    s = replace(SUN, active_end_source=FIXED, active_end=time(6, 30))
+    rises = fake_sun({date(2026, 7, 14): (time(6, 31), None), date(2026, 7, 15): (time(6, 29), None)})
+
+    def check(now):
+        return active_window(now, s, rises)
+
+    assert check(at(6, 30, (2026, 7, 14)))[1] is False
+    assert check(at(6, 31, (2026, 7, 14)))[1] is True
+    for hour, minute in ((0, 0), (3, 0), (6, 28)):  # through midnight, on yesterday's window
+        window, is_active = check(at(hour, minute))
+        assert is_active and hhmm(window) == ("07-14 06:31", "07-15 06:30")
+    window, is_active = check(at(6, 29))  # both windows hold it; today's is reported
+    assert is_active and hhmm(window) == ("07-15 06:29", "07-15 06:30")
+    assert check(at(6, 30))[1] is False
+    assert check(at(12, 0))[1] is False
+
+
+def test_todays_window_wraps_when_yesterdays_did_not():
+    s = replace(SUN, active_end_source=FIXED, active_end=time(6, 30))
+    rises = fake_sun({date(2026, 7, 14): (time(6, 29), None), date(2026, 7, 15): (time(6, 31), None)})
+    assert active_window(at(6, 29, (2026, 7, 14)), s, rises)[1] is True
+    assert active_window(at(12, 0, (2026, 7, 14)), s, rises)[1] is False
+    assert active_window(at(3, 0), s, rises)[1] is False  # yesterday's window ended yesterday
+    window, is_active = active_window(at(6, 31), s, rises)
+    assert is_active and hhmm(window) == ("07-15 06:31", "07-16 06:30")
+    assert active_window(at(3, 0, (2026, 7, 16)), s, rises)[1] is True
+
+
+def test_ends_that_round_to_the_same_minute_leave_no_active_hours():
+    s = replace(SUN, active_end_source=FIXED, active_end=time(6, 30))
+    rise = datetime(2026, 7, 15, 6, 29, 40, tzinfo=NY).astimezone(UTC)
+    rises = fake_sun({date(2026, 7, 15): (rise, None)})
+    for hour, minute in ((6, 29), (6, 30), (12, 0), (23, 59)):
+        window, is_active = active_window(at(hour, minute), s, rises)
+        assert not is_active and window.empty
+        assert window.notes == ("The active hours start and end at the same minute on Jul 15, so there are none.",)
+
+
+def test_a_fallback_equal_to_the_other_end_leaves_no_active_hours():
+    # No sunrise, so the 06:00 fallback, and a sunset at 06:00 too: empty, not all day.
+    sets = fake_sun(default=(None, time(6, 0)))
+    for hour in (3, 6, 12):
+        window, is_active = active_window(at(hour, 0), SUN, sets)
+        assert not is_active and window.empty
+        assert (window.start_source, window.end_source) == (FIXED, SUNSET)
+        assert len(window.notes) == 2 and "Using the fallback time 06:00" in window.notes[0]
+
+
+@pytest.mark.parametrize("as_local", [True, False])
+def test_a_sunset_in_the_repeated_hour_ends_control_only_at_that_instant(as_local):
+    # November 1, 2026: 01:00-02:00 happens twice in New York. The sunset is the second 01:30.
+    s = replace(SUN, active_start_source=FIXED, active_start=time(0, 10))
+    sunset = datetime(2026, 11, 1, 6, 30, tzinfo=UTC)
+    sets = fake_sun({date(2026, 11, 1): (None, sunset)})
+
+    def active(utc_hour, minute):
+        now = datetime(2026, 11, 1, utc_hour, minute, tzinfo=UTC)
+        return active_window(now.astimezone(NY) if as_local else now, s, sets)[1]
+
+    assert active(5, 30) is True   # the first 01:30
+    assert active(5, 59) is True
+    assert active(6, 29) is True   # the second 01:29
+    assert active(6, 30) is False  # the second 01:30
+    assert local(2026, 11, 1, 1, 30) == local(2026, 11, 1, 1, 30, fold=1)  # why UTC is compared
+
+
+@pytest.mark.parametrize(
+    "day, sunrise, sunset",
+    [
+        ((2026, 3, 7), "06:32", "18:07"),   # the day before clocks go forward
+        ((2026, 3, 8), "07:30", "19:08"),
+        ((2026, 10, 31), "07:34", "18:09"),  # the day before clocks go back
+        ((2026, 11, 1), "06:35", "17:07"),
+    ],
+)
+def test_sun_times_follow_daylight_saving_changes(day, sunrise, sunset):
+    window, is_active = active_window(at(12, 0, day), SUN)
+    assert is_active
+    assert (window.start.strftime("%H:%M"), window.end.strftime("%H:%M")) == (sunrise, sunset)
+    assert window.start.date() == window.end.date() == date(*day)
+
+
+def test_a_fixed_time_skipped_by_the_clock_change_moves_forward():
+    s = replace(SUN, active_start_source=FIXED, active_start=time(2, 30))
+    day = (2026, 3, 8)  # 02:00-03:00 doesn't exist
+    window, _ = active_window(at(12, 0, day), s)
+    assert window.start.strftime("%H:%M") == "03:30"
+    assert active_window(datetime(2026, 3, 8, 7, 29, tzinfo=UTC), s)[1] is False
+    assert active_window(datetime(2026, 3, 8, 7, 30, tzinfo=UTC), s)[1] is True
+
+
+LONGYEARBYEN = Settings(
+    timezone="Arctic/Longyearbyen", latitude=78.2232, longitude=15.6267,
+    active_start_source=SUNRISE, active_end_source=SUNSET,
+)
+
+
+@pytest.mark.parametrize(
+    "day, why",
+    [((2026, 6, 21), "the sun doesn't set on Jun 21"), ((2026, 12, 21), "the sun doesn't rise on Dec 21")],
+)
+def test_polar_day_and_night_use_the_fallback_times(day, why):
+    zone = ZoneInfo("Arctic/Longyearbyen")
+    window, is_active = active_window(datetime(*day, 12, 0, tzinfo=zone), LONGYEARBYEN)
+    assert is_active
+    assert (window.start_source, window.end_source) == (FIXED, FIXED)
+    assert (window.start.strftime("%H:%M"), window.end.strftime("%H:%M")) == ("06:00", "23:00")
+    assert window.notes == (
+        f"No sunrise: {why} at this latitude. Using the fallback time 06:00.",
+        f"No sunset: {why} at this latitude. Using the fallback time 23:00.",
+    )
+    assert active_window(datetime(*day, 23, 30, tzinfo=zone), LONGYEARBYEN)[1] is False
+
+
+def test_only_the_missing_end_falls_back():
+    window, is_active = active_window(at(12, 0), SUN, fake_sun(default=(None, time(20, 0))))
+    assert is_active and hhmm(window) == ("07-15 06:00", "07-15 20:00")
+    assert (window.start_source, window.end_source) == (FIXED, SUNSET)
+    assert window.notes == ("No sunrise: there is no sunrise on Jul 15 at this location. Using the fallback time 06:00.",)
+
+
+def test_a_calculation_error_falls_back():
+    def broken(day, latitude, longitude):
+        raise ZeroDivisionError
+
+    window, is_active = active_window(at(12, 0), SUN, broken)
+    assert is_active and (window.start_source, window.end_source) == (FIXED, FIXED)
+    assert "couldn't be calculated (ZeroDivisionError)" in window.notes[0]
+
+
+@pytest.mark.parametrize(
+    "zone, latitude, longitude, sunrise, sunset",
+    [
+        ("Pacific/Kiritimati", 1.8721, -157.4278, "06:24", "18:38"),  # UTC+14
+        ("Pacific/Pago_Pago", -14.2756, -170.7020, "06:46", "18:03"),  # UTC-11
+    ],
+)
+def test_sun_events_are_the_ones_on_the_local_date_either_side_of_the_date_line(
+    zone, latitude, longitude, sunrise, sunset
+):
+    s = Settings(timezone=zone, latitude=latitude, longitude=longitude,
+                 active_start_source=SUNRISE, active_end_source=SUNSET)
+    window, is_active = active_window(datetime(2026, 6, 21, 12, 0, tzinfo=ZoneInfo(zone)), s)
+    assert is_active and not window.notes
+    assert window.start.date() == window.end.date() == date(2026, 6, 21)
+    assert (window.start.strftime("%H:%M"), window.end.strftime("%H:%M")) == (sunrise, sunset)
+
+
+def test_a_sunset_just_after_midnight_comes_from_two_calculation_dates_back():
+    # UTC+14 with a longitude near the date line's other side and a 21-hour day: the sunset at 00:13
+    # on June 10 follows the solar noon of UTC June 8.
+    zone = ZoneInfo("Pacific/Kiritimati")
+    s = Settings(timezone="Pacific/Kiritimati", latitude=64.0, longitude=-178.75,
+                 active_start=time(0, 5), active_end_source=SUNSET)
+    expected = sun.sun_times(date(2026, 6, 8), 64.0, -178.75).sunset.astimezone(zone)
+    assert (expected.date(), expected.hour, expected.minute) == (date(2026, 6, 10), 0, 13)
+    for near in (date(2026, 6, 9), date(2026, 6, 10), date(2026, 6, 11)):
+        other = sun.sun_times(near, 64.0, -178.75).sunset
+        assert other is None or other.astimezone(zone).date() != date(2026, 6, 10)
+    window, is_active = active_window(datetime(2026, 6, 10, 0, 10, tzinfo=zone), s)
+    assert is_active and not window.notes and window.end_source == SUNSET
+    assert hhmm(window) == ("06-10 00:05", "06-10 00:13")
+
+
+def test_a_sunrise_just_before_midnight_comes_from_two_calculation_dates_ahead():
+    # The mirror case, in UTC-12: only the calculation for July 17 puts a sunrise on local July 15.
+    zone = ZoneInfo("Etc/GMT+12")
+    rise = datetime(2026, 7, 15, 23, 50, tzinfo=zone).astimezone(UTC)
+
+    def calculate(day, latitude, longitude):
+        return sun.SunTimes(rise if day == date(2026, 7, 17) else None, None, sun.NORMAL)
+
+    s = Settings(timezone="Etc/GMT+12", latitude=-65.0, longitude=180.0,
+                 active_start_source=SUNRISE, active_end=time(23, 55))
+    window, is_active = active_window(datetime(2026, 7, 15, 23, 52, tzinfo=zone), s, calculate)
+    assert is_active and window.start_source == SUNRISE and not window.notes
+    assert hhmm(window) == ("07-15 23:50", "07-15 23:55")
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [
+        ({"active_start_source": SUNSET}, "start at a fixed time or at sunrise"),
+        ({"active_end_source": SUNRISE}, "end at a fixed time or at sunset"),
+        ({"active_start_source": "noon"}, "start at a fixed time or at sunrise"),
+        ({"active_start_source": SUNRISE}, "need the greenhouse latitude and longitude"),
+        ({"active_end_source": SUNSET}, "need the greenhouse latitude and longitude"),
+        ({"latitude": 38.9}, "both latitude and longitude"),
+        ({"longitude": -77.0}, "both latitude and longitude"),
+        ({"latitude": 90.1, "longitude": 0.0}, "latitude must be between -90 and 90"),
+        ({"latitude": 0.0, "longitude": -180.5}, "longitude must be between -180 and 180"),
+        ({"latitude": float("nan"), "longitude": 0.0}, "latitude must be a number"),
+        ({"latitude": "38.9", "longitude": 0.0}, "latitude must be a number"),
+        ({"latitude": True, "longitude": 0.0}, "latitude must be a number"),
+        # Equal times stay rejected when they're only fallbacks.
+        ({"active_start": time(6, 0), "active_end": time(6, 0), "active_start_source": SUNRISE,
+          "active_end_source": SUNSET, **WASHINGTON}, "must not be empty"),
+    ],
+)
+def test_settings_reject_invalid_window_sources_and_locations(changes, message):
+    with pytest.raises(ValueError, match=message):
+        Settings(**changes)
+
+
+def test_a_location_alone_is_allowed_and_integers_are_accepted():
+    assert Settings(latitude=39, longitude=-77).uses_sun is False
+    assert Settings(latitude=39, longitude=-77, active_end_source=SUNSET).uses_sun is True
+
+
+def test_decide_uses_the_sun_window_and_reports_it():
+    now = at(5, 30)  # before the 05:55 sunrise
+    d = decide(now, SUN, reading(now, 105), HOT)
+    assert (d.desired_on, d.reason, d.in_active_hours) == (False, Reason.NIGHT, False)
+    assert hhmm(d.window) == ("07-15 05:55", "07-15 20:33")
+    now = at(5, 56)
+    d = decide(now, SUN, reading(now, 105), BASELINED)
+    assert (d.desired_on, d.reason, d.in_active_hours) == (True, Reason.TOO_HOT, True)
+
+
+def test_cycles_run_outside_a_sun_window():
+    now = at(4, 5)
+    d = decide(now, SUN, reading(now, 105), HOT)
+    assert (d.desired_on, d.reason, d.in_cycle, d.in_active_hours) == (True, Reason.CYCLE, True, False)
+
+
+def test_decide_accepts_injected_sun_times():
+    now = at(21, 0)
+    d = decide(now, SUN, reading(now, 105), BASELINED, sun_times=fake_sun(default=(time(6, 0), time(22, 0))))
+    assert d.in_active_hours and d.window.end.strftime("%H:%M") == "22:00"
