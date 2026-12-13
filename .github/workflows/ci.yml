@@ -56,7 +56,7 @@ jobs:
       uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
       with:
         distribution: temurin
-        java-version: '21'
+        java-version: '25'
 
     - name: Set up Cloud SDK
       uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
@@ -70,7 +70,9 @@ jobs:
       run: |
         set -o pipefail
         gcloud emulators firestore start --host-port=127.0.0.1:8085 > emulator.log 2>&1 &
-        for i in $(seq 1 60); do curl -sf http://127.0.0.1:8085 >/dev/null && break; sleep 1; done
+        for i in $(seq 1 60); do curl -sf --max-time 2 http://127.0.0.1:8085 >/dev/null && break; sleep 1; done
+        # Stop here if it never came up, instead of running every test against a dead port.
+        if ! curl -sf --max-time 2 http://127.0.0.1:8085 >/dev/null; then echo "the Firestore emulator did not start"; exit 1; fi
         FIRESTORE_EMULATOR_HOST=127.0.0.1:8085 python -m pytest -v -rs src/tests/test_worker.py src/tests/test_store.py | tee result.txt
         # Fail if the emulator variants were skipped rather than run.
         if grep -q SKIPPED result.txt; then echo "emulator tests were skipped"; exit 1; fi
