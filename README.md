@@ -142,20 +142,21 @@ It is already set up: the bootstrap was applied on 2026-10-18, its state is in t
 
 This isn't a turnkey install. The steps below include editing the Terraform and the workflow, and they haven't been run end to end on a second project.
 
-`PROJECT` stands for the new project's ID in every command. The commands in the bootstrap README name `greenhouse-alerter`; don't copy them unchanged.
+Work in a fork or a separate repository, not this one: the deploy trust is pinned to one repository's numeric ID, and this repository's variables belong to the existing deployment. In the commands below, `PROJECT` stands for the new project's ID and `OWNER/REPO` for the new repository. The commands in the bootstrap README name `greenhouse-alerter` and set variables on whichever repository the checkout points at; don't copy them unchanged.
 
 1. Set up SensorPush and IFTTT as described under [Accounts and hardware](#accounts-and-hardware).
 2. Point the code at the new project:
-   - `terraform/bootstrap/variables.tf`: the defaults for `project_id`, `project_number` and `github_repository_id`.
+   - `terraform/bootstrap/variables.tf`: the defaults for `project_id`, `project_number` and `github_repository_id`. Get the new repository's ID with `gh api repos/OWNER/REPO --jq .id`.
    - `terraform/variables.tf`: the defaults for `project_id` and `project_number`.
    - `terraform/bootstrap/backend.tf` and `terraform/versions.tf`: the state bucket, `PROJECT-tfstate`. The bootstrap derives the bucket's name from the project ID.
    - `.github/workflows/ci.yml`: `PROJECT_ID` and `IMAGE`.
 3. Remove the `import` block from `terraform/bootstrap/secrets.tf`. It adopts three secrets that exist only in the original project; without it, Terraform creates all four containers.
-4. Copy `terraform/bootstrap/terraform.tfvars.example` to `terraform.tfvars` and fill in `admin_email` and `billing_account_id`.
-5. Apply the bootstrap with local state, then move the state into the bucket it created:
+4. Give Terraform credentials for an owner of the project. Being signed in to `gcloud` isn't enough: either run `gcloud auth application-default login`, or set `GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token)` in the shell that runs Terraform.
+5. Fill in the bootstrap variables, apply with local state, then move the state into the bucket the apply created:
 
    ```sh
    cd terraform/bootstrap
+   cp terraform.tfvars.example terraform.tfvars   # fill in admin_email and billing_account_id
    mv backend.tf backend.tf.next
    terraform init
    terraform plan
@@ -165,17 +166,13 @@ This isn't a turnkey install. The steps below include editing the Terraform and 
    terraform plan    # expect "No changes"
    ```
 
-6. Add a first value to each secret that has none. Check before adding:
+6. Add a first value to each secret that has none. For `SENSORPUSH_USER`, `SENSORPUSH_PASSWORD` and `IFTTT_KEY` in turn, check for an existing version, then read the value from a prompt so it stays out of the shell history:
 
    ```sh
-   gcloud secrets versions list SENSORPUSH_USER --project PROJECT
-   ```
-
-   For `SENSORPUSH_USER`, `SENSORPUSH_PASSWORD` and `IFTTT_KEY`, read the value from a prompt so it stays out of the shell history:
-
-   ```sh
+   NAME=SENSORPUSH_USER    # then SENSORPUSH_PASSWORD, then IFTTT_KEY
+   gcloud secrets versions list "$NAME" --project PROJECT
    read -rs VALUE
-   printf %s "$VALUE" | gcloud secrets versions add SENSORPUSH_USER --data-file=- --project PROJECT
+   printf %s "$VALUE" | gcloud secrets versions add "$NAME" --data-file=- --project PROJECT
    unset VALUE
    ```
 
@@ -193,8 +190,18 @@ This isn't a turnkey install. The steps below include editing the Terraform and 
    ```
 
    Then, if the project has no organization, do the Console step in [the bootstrap README](terraform/bootstrap/README.md#manual-console-step-no-api-exists-for-it) and check it with `gcloud iap settings get --project PROJECT --resource-type=iap_web`.
-8. Set the [GitHub repository variables](#github-repository-variables), running `terraform output` in `terraform/bootstrap/`.
-9. Push to `main`. CI deploys both services, the scheduler job, the alerts and the dashboard.
+8. Set the [GitHub repository variables](#github-repository-variables) on the new repository, from `terraform/bootstrap/`:
+
+   ```sh
+   for v in workload_identity_provider:GCP_WORKLOAD_IDENTITY_PROVIDER \
+            deploy_service_account:GCP_DEPLOY_SERVICE_ACCOUNT \
+            admin_notification_channel:GCP_NOTIFICATION_CHANNEL; do
+     gh variable set "${v#*:}" --repo OWNER/REPO --body "$(terraform output -raw "${v%%:*}")"
+   done
+   gh variable set ADMIN_EMAILS --repo OWNER/REPO --body "you@example.com"
+   ```
+
+9. Push to `main` of `OWNER/REPO` (check `git remote -v` first). CI deploys both services, the scheduler job, the alerts and the dashboard.
 10. Follow [Go live](#go-live), adding `--project PROJECT` to its `gcloud` command.
 
 ## Development
