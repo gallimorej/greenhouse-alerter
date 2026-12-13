@@ -246,7 +246,17 @@ def test_settings_page_offers_sources_and_an_optional_location(admin):
     assert '<option value="sunset">At sunset</option>' in page
     latitude = re.search(r'<input name="latitude"[^>]*>', page).group(0)
     assert 'step="any"' in latitude and 'value=""' in latitude and "required" not in latitude
-    assert "With the saved settings: 06:00 (fixed time) – 23:00 (fixed time)." in page
+    assert "With the saved settings, the hours that start today: 06:00 (fixed time) – 23:00 (fixed time)." in page
+
+
+def test_settings_preview_is_tonights_window_while_last_nights_is_running(admin, store, clock):
+    store.update_config(
+        lambda c: c.__class__(**{**c.__dict__, "controller": Settings(active_start=time(20, 0), active_end=time(4, 0))}),
+        "x", "settings_changed", clock(),
+    )
+    clock.t = utc(2026, 7, 15, 7, 0)  # 03:00 in New York, inside the hours that began last night
+    page = admin.get("/admin/settings", headers=ADMIN).get_data(as_text=True)
+    assert "the hours that start today: 20:00 (fixed time) – 04:00 Jul 16 (fixed time)." in page
 
 
 def test_save_sun_window_then_page_shows_todays_resolved_hours(admin, store):
@@ -257,7 +267,7 @@ def test_save_sun_window_then_page_shows_todays_resolved_hours(admin, store):
     assert '<option value="sunrise" selected>At sunrise</option>' in page
     assert '<option value="sunset" selected>At sunset</option>' in page
     assert 'value="38.9072"' in page and 'value="-77.0369"' in page
-    assert "With the saved settings: 05:55 (sunrise) – 20:33 (sunset)." in page
+    assert "the hours that start today: 05:55 (sunrise) – 20:33 (sunset)." in page
 
 
 def test_rejected_sun_window_redisplays_what_was_submitted(admin, store):
@@ -409,6 +419,16 @@ def test_dashboard_dates_an_overnight_end_and_names_a_changed_zone(admin, store,
         clock, end=datetime(2026, 7, 16, 9, 0, tzinfo=timezone.utc), timezone="Europe/London")
     page = admin.get("/admin/", headers=ADMIN).get_data(as_text=True)
     assert "10:55 (sunrise) – 10:00 Jul 16 (fixed time) · Europe/London" in page
+
+
+def test_dashboard_shows_fixed_hours_as_configured_across_a_clock_change(admin, store, clock):
+    # 02:30 doesn't exist on March 8; stored as an instant it reads back as 03:30.
+    clock.t = utc(2026, 3, 8, 7, 15)
+    store.docs[STATUS] = tick_status(
+        clock, start=utc(2026, 3, 8, 7, 30), end=utc(2026, 3, 8, 8, 0), start_source="fixed",
+        start_time="02:30", end_time="04:00", start_date="2026-03-08", end_date="2026-03-08")
+    page = admin.get("/admin/", headers=ADMIN).get_data(as_text=True)
+    assert "Last tick's active hours: 02:30 (fixed time) – 04:00 (fixed time)</p>" in page
 
 
 def test_dashboard_warns_about_a_fallback(admin, store, clock):

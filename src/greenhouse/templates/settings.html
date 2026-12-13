@@ -56,7 +56,7 @@
     </div>
     <p class="muted">Outside these hours temperature control is off; cycles still run. If the start isn't before the stop on a given day, the hours run overnight to the next day's stop.</p>
     {% if today %}
-      <p class="muted">With the saved settings: {% if today.empty %}no active hours today{% else %}{{ today.text }}{% endif %}.{% for note in today.notes %} {{ note }}{% endfor %}</p>
+      <p class="muted">With the saved settings, the hours that start today: {% if today.empty %}none{% else %}{{ today.text }}{% endif %}.{% for note in today.notes %} {{ note }}{% endfor %}</p>
     {% endif %}
   </section>
 

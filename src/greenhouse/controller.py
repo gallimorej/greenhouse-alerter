@@ -144,6 +144,9 @@ class ActiveWindow:
     notes: tuple[str, ...] = ()
     # The two ends came out equal, so there are no active hours in this window.
     empty: bool = False
+    # Two fixed times: the decision compares wall-clock times, so ``start`` and ``end`` are the
+    # configured times on their dates as written, even one a clock change skips or repeats.
+    wall_clock: bool = False
 
     def contains(self, now: datetime) -> bool:
         # In UTC: comparing two datetimes in the same ZoneInfo ignores which repeat of an hour each is.
@@ -248,10 +251,14 @@ def _window_starting(day: date, settings: Settings, zone: ZoneInfo, sun_times: S
         on = f"{day:%b} {day.day}"
         notes.append(f"The active hours start and end at the same minute on {on}, so there are none.")
     elif end < start:
-        end, end_source, end_note = _boundary(
+        # A fallback today can be what made the window run overnight, so today's note stays.
+        end, end_source, next_note = _boundary(
             day + timedelta(days=1), settings.active_end_source, settings.active_end, settings, zone, sun_times
         )
-        notes = [n for n in (start_note, end_note) if n]
+        if end_note:
+            notes.append("So the active hours run overnight to the next day's stop.")
+        if next_note:
+            notes.append(next_note)
     return ActiveWindow(
         start=start.astimezone(zone),
         end=end.astimezone(zone),
@@ -271,19 +278,37 @@ def active_window(
     that starts today.
 
     With two fixed times the answer comes from ``in_active_hours``, on wall-clock time as it always
-    has, and the window is only for display. With a sun source the active hours are dated instants:
+    has, and the window reports the configured times as written. With a sun source the active hours are dated instants:
     ``now`` is active when it's inside the window that started today or the one that started
     yesterday (a window ends by the day after it starts). Start inclusive, end exclusive.
     """
     zone = ZoneInfo(settings.timezone)
     local = now.astimezone(zone)
-    sun_times = sun_times or sun.sun_times
-    today = _window_starting(local.date(), settings, zone, sun_times)
-    yesterday = _window_starting(local.date() - timedelta(days=1), settings, zone, sun_times)
+    if not settings.uses_sun:
+        day = local.date()
+        # Overnight hours before today's stop belong to the window that began yesterday.
+        if settings.active_start > settings.active_end and local.time() < settings.active_end:
+            day -= timedelta(days=1)
+        return window_starting(day, settings), in_active_hours(local, settings)
+    today = window_starting(local.date(), settings, sun_times)
+    yesterday = window_starting(local.date() - timedelta(days=1), settings, sun_times)
     window = yesterday if yesterday.contains(now) and not today.contains(now) else today
+    return window, today.contains(now) or yesterday.contains(now)
+
+
+def window_starting(day: date, settings: Settings, sun_times: SunTimesFn | None = None) -> ActiveWindow:
+    """The active hours that start on local date ``day``."""
+    zone = ZoneInfo(settings.timezone)
     if settings.uses_sun:
-        return window, today.contains(now) or yesterday.contains(now)
-    return window, in_active_hours(local, settings)
+        return _window_starting(day, settings, zone, sun_times or sun.sun_times)
+    overnight = settings.active_start > settings.active_end
+    return ActiveWindow(
+        start=datetime.combine(day, settings.active_start, tzinfo=zone),
+        end=datetime.combine(day + timedelta(days=overnight), settings.active_end, tzinfo=zone),
+        start_source=FIXED,
+        end_source=FIXED,
+        wall_clock=True,
+    )
 
 
 def next_cycle_start(now: datetime, settings: Settings) -> datetime | None:

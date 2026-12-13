@@ -88,6 +88,8 @@ def _window_detail(window: controller.ActiveWindow | None) -> dict:
         "window_start_source": window.start_source,
         "window_end_source": window.end_source,
         "window_notes": list(window.notes),
+        # True for two fixed times, compared on the wall clock; the times are then as configured.
+        "window_wall_clock": window.wall_clock,
     }
 
 

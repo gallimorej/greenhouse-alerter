@@ -3,8 +3,9 @@
 The equations are those of the NOAA Solar Calculator (https://gml.noaa.gov/grad/solcalc/calcdetails.html),
 which follow Jean Meeus, *Astronomical Algorithms*. Sunrise and sunset are the moments the sun's upper
 limb is on the horizon with standard atmospheric refraction (zenith 90.833°). The results are within
-about a minute of published tables at mid-latitudes; terrain and unusual refraction aren't modeled, and
-the error grows near the polar circles.
+about a minute of published tables at mid-latitudes; terrain and unusual refraction aren't modeled. The
+error grows near the polar circles: on the days polar day starts or ends, when the sun skims the
+horizon at midnight, it is a few minutes.
 
 Pure arithmetic: no network, no cache, nothing that can go stale.
 """
@@ -17,6 +18,11 @@ ZENITH_DEGREES = 90.833
 # The hour angle is undefined at the poles themselves (cos(latitude) is 0).
 MAX_LATITUDE = 89.99
 
+# How finely the day is searched for the sun crossing the horizon. A dip below it shorter than this
+# (minutes after the start of polar day) can be missed.
+SEARCH_STEP = timedelta(minutes=3)
+SEARCH_STEPS = 12 * 60 // 3
+
 NORMAL = "normal"
 POLAR_DAY = "polar_day"
 POLAR_NIGHT = "polar_night"
@@ -28,7 +34,9 @@ class SunTimes:
 
     sunrise: datetime | None
     sunset: datetime | None
-    condition: str  # NORMAL, POLAR_DAY (sun stays up) or POLAR_NIGHT (sun stays down)
+    # NORMAL when both happen. Otherwise POLAR_DAY (the sun is up at noon) or POLAR_NIGHT, even if
+    # one of the two events still happens on a day the season is changing.
+    condition: str
 
 
 def _solar(when: datetime) -> tuple[float, float]:
@@ -61,20 +69,41 @@ def _solar(when: datetime) -> tuple[float, float]:
     return equation_of_time, declination
 
 
-def _cos_hour_angle(latitude: float, declination: float) -> float:
+def _is_up(when: datetime, latitude: float, longitude: float) -> bool:
+    """Whether the sun's upper limb is above the horizon at a UTC instant."""
+    equation_of_time, declination = _solar(when)
+    minutes = when.hour * 60 + when.minute + when.second / 60 + when.microsecond / 60e6
+    hour_angle = math.radians((minutes + equation_of_time + 4 * longitude) / 4 - 180)
     lat = math.radians(latitude)
-    return math.cos(math.radians(ZENITH_DEGREES)) / (math.cos(lat) * math.cos(declination)) - math.tan(
-        lat
-    ) * math.tan(declination)
+    cos_zenith = math.sin(lat) * math.sin(declination) + math.cos(lat) * math.cos(declination) * math.cos(
+        hour_angle
+    )
+    return cos_zenith >= math.cos(math.radians(ZENITH_DEGREES))
+
+
+def _crossing(below: datetime, above: datetime, latitude: float, longitude: float) -> datetime:
+    """The instant between a moment the sun is down and a moment it's up, to the second."""
+    while abs(above - below) > timedelta(seconds=1):
+        middle = below + (above - below) / 2
+        if _is_up(middle, latitude, longitude):
+            above = middle
+        else:
+            below = middle
+    return above
 
 
 def sun_times(day: date, latitude: float, longitude: float) -> SunTimes:
-    """The sunrise before and the sunset after solar noon at this longitude on UTC date ``day``.
+    """The last sunrise in the 12 hours before, and the first sunset in the 12 hours after, solar
+    noon at this longitude on UTC date ``day``.
 
     ``day`` is a UTC calendar date. Solar noon for it is near 12:00 UTC minus four minutes per degree
     of east longitude, so it and the events around it can fall on the neighboring UTC date, and on
     another local date again once converted to a time zone. A caller that wants the events of a local
     date looks through the neighboring calculation dates (see ``controller``).
+
+    The events are found by following the sun's elevation through the day, not from its position at
+    noon alone. Near the start or end of polar day the sun can dip below the horizon around midnight
+    and rise again although its noon position says it never sets; those crossings are real events.
     """
     if not (math.isfinite(latitude) and math.isfinite(longitude)):
         raise ValueError("latitude and longitude must be finite")
@@ -82,31 +111,27 @@ def sun_times(day: date, latitude: float, longitude: float) -> SunTimes:
         raise ValueError("latitude or longitude out of range")
     latitude = max(-MAX_LATITUDE, min(MAX_LATITUDE, latitude))
     midnight = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+    equation_of_time, _ = _solar(midnight + timedelta(minutes=720 - 4 * longitude))
+    noon = midnight + timedelta(minutes=720 - 4 * longitude - equation_of_time)
 
-    def noon_minutes(equation_of_time: float) -> float:
-        return 720 - 4 * longitude - equation_of_time
+    def up(when: datetime) -> bool:
+        return _is_up(when, latitude, longitude)
 
-    equation_of_time, declination = _solar(midnight + timedelta(minutes=720 - 4 * longitude))
-    noon = noon_minutes(equation_of_time)
-    cos_h = _cos_hour_angle(latitude, declination)
-    if cos_h > 1:
-        return SunTimes(None, None, POLAR_NIGHT)
-    if cos_h < -1:
-        return SunTimes(None, None, POLAR_DAY)
+    def first_change(direction: int) -> datetime | None:
+        """Walking away from noon, the first step from up (nearer noon) to down (farther)."""
+        near, near_up = noon, up(noon)
+        # One step past 12 hours, so consecutive dates' searches overlap instead of leaving a gap.
+        for _ in range(SEARCH_STEPS + 1):
+            far = near + direction * SEARCH_STEP
+            far_up = up(far)
+            if near_up and not far_up:
+                return _crossing(far, near, latitude, longitude)
+            near, near_up = far, far_up
+        return None
 
-    def event(sign: int) -> tuple[datetime | None, str]:
-        minutes = noon + sign * 4 * math.degrees(math.acos(cos_h))
-        # One refinement: the sun's position at the estimated event rather than at noon.
-        eq, decl = _solar(midnight + timedelta(minutes=minutes))
-        refined = _cos_hour_angle(latitude, decl)
-        if refined > 1:
-            return None, POLAR_NIGHT
-        if refined < -1:
-            return None, POLAR_DAY
-        minutes = noon_minutes(eq) + sign * 4 * math.degrees(math.acos(refined))
-        return midnight + timedelta(minutes=minutes), NORMAL
-
-    sunrise, rise_condition = event(-1)
-    sunset, set_condition = event(1)
-    condition = rise_condition if rise_condition != NORMAL else set_condition
+    sunrise, sunset = first_change(-1), first_change(1)
+    if sunrise is not None and sunset is not None:
+        condition = NORMAL
+    else:
+        condition = POLAR_DAY if up(noon) else POLAR_NIGHT
     return SunTimes(sunrise, sunset, condition)

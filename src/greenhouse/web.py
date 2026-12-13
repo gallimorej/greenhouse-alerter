@@ -10,7 +10,7 @@ import logging
 import secrets as pysecrets
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from flask import Blueprint, Flask, abort, current_app, flash, g, redirect, render_template, request, url_for
@@ -25,7 +25,7 @@ from greenhouse.auth import AuthError, IapVerifier, SchedulerVerifier, Verifier,
 from greenhouse.fans import IftttClient
 from greenhouse.sensors import CallPolicy, SensorPushClient, SensorSource, SensorUnavailable
 from greenhouse.models import Reading
-from greenhouse.store import EVENTS_MAX, LINK_CHECK, Store
+from greenhouse.store import EVENTS_MAX, LINK_CHECK, Store, window_status
 from greenhouse.worker import run_tick
 
 log = logging.getLogger(__name__)
@@ -224,14 +224,10 @@ def settings():
 def _settings_page(config, form, errors):
     now = services().now()
     try:
-        window, _ = controller.active_window(now, config.controller)
-        today = window_display(
-            {"start": window.start, "end": window.end, "start_source": window.start_source,
-             "end_source": window.end_source, "notes": list(window.notes), "empty": window.empty,
-             "timezone": config.controller.timezone},
-            now,
-            config.controller.timezone,
-        )
+        # The hours that start today, also while last night's are still running.
+        zone = config.controller.timezone
+        window = controller.window_starting(now.astimezone(ZoneInfo(zone)).date(), config.controller)
+        today = window_display(window_status(window, zone), now, zone)
     except Exception:  # the page must still open so a bad saved value can be fixed
         today = None
     return render_template("settings.html", config=config, form=form, errors=errors, today=today)
@@ -579,10 +575,13 @@ def window_display(window: dict | None, as_of: datetime | None, current_zone: st
         today = as_of.astimezone(zone).date()
 
         def side(key):
-            local = window[key].astimezone(zone)
-            text = f"{local:%H:%M}"
-            if local.date() != today:
-                text += f" {local:%b} {local.day}"
+            if window.get(key + "_time"):  # two fixed times: as configured, not as an instant
+                text, day = str(window[key + "_time"]), date.fromisoformat(window[key + "_date"])
+            else:
+                local = window[key].astimezone(zone)
+                text, day = f"{local:%H:%M}", local.date()
+            if day != today:
+                text += f" {day:%b} {day.day}"
             return f"{text} ({SOURCE_LABELS[window[key + '_source']]})"
 
         return {

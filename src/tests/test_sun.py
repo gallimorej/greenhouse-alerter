@@ -14,19 +14,23 @@ LONGYEARBYEN = (78.2232, 15.6267, "Arctic/Longyearbyen")
 TOLERANCE = timedelta(minutes=2)
 
 
-# Published sunrise and sunset times, local, to the minute. The second date is the sunset's when it
-# isn't the sunrise's.
+TROMSO = (69.6492, 18.9553, "Europe/Oslo")
+
+
+# Sunrise and sunset as published in timeanddate.com's monthly tables, local time to the minute:
+# https://www.timeanddate.com/sun/<place>?month=<m>&year=2026 with place usa/washington-dc,
+# uk/london, australia/sydney or ecuador/quito. Read on 2026-12-13.
 @pytest.mark.parametrize(
     "place, day, sunrise, sunset",
     [
-        (WASHINGTON, (2026, 6, 21), (5, 43), (20, 37)),
-        (WASHINGTON, (2026, 12, 21), (7, 23), (16, 50)),
-        (WASHINGTON, (2026, 3, 20), (7, 12), (19, 20)),
+        (WASHINGTON, (2026, 6, 21), (5, 43), (20, 36)),
+        (WASHINGTON, (2026, 12, 21), (7, 23), (16, 49)),
+        (WASHINGTON, (2026, 3, 20), (7, 11), (19, 20)),
         (LONDON, (2026, 6, 21), (4, 43), (21, 21)),
-        (LONDON, (2026, 12, 21), (8, 4), (15, 53)),
-        (SYDNEY, (2026, 6, 21), (7, 0), (16, 54)),
-        (SYDNEY, (2026, 12, 21), (5, 41), (20, 5)),
-        (QUITO, (2026, 9, 22), (6, 3), (18, 10)),
+        (LONDON, (2026, 12, 21), (8, 3), (15, 53)),
+        (SYDNEY, (2026, 6, 21), (6, 59), (16, 53)),
+        (SYDNEY, (2026, 12, 21), (5, 40), (20, 5)),
+        (QUITO, (2026, 9, 22), (6, 3), (18, 9)),
     ],
 )
 def test_matches_published_times(place, day, sunrise, sunset):
@@ -40,6 +44,45 @@ def test_matches_published_times(place, day, sunrise, sunset):
     assert times.condition == NORMAL
     assert abs(times.sunrise.astimezone(zone) - datetime(*day, *sunrise, tzinfo=zone)) <= TOLERANCE
     assert abs(times.sunset.astimezone(zone) - datetime(*day, *sunset, tzinfo=zone)) <= TOLERANCE
+
+
+# Around the start and end of polar day the sun skims the horizon at midnight, so a small error in
+# its height moves the crossing by minutes. These events are held to four minutes, not two.
+GRAZING_TOLERANCE = timedelta(minutes=4)
+
+
+def near(event, *local):
+    zone = ZoneInfo(TROMSO[2])
+    return event is not None and abs(event.astimezone(zone) - datetime(*local, tzinfo=zone)) <= GRAZING_TOLERANCE
+
+
+def test_the_last_sunrise_before_polar_day_is_found():
+    # Tromsø, from https://www.timeanddate.com/sun/norway/tromso?month=5&year=2026 (read 2026-12-13):
+    # May 17 sunrise 01:17; May 18 sunset 00:27 then sunrise 00:52; up all day from May 19. At noon on
+    # May 18 the sun's position alone says it never sets, yet it rose 25 minutes after setting.
+    latitude, longitude, _ = TROMSO
+    may_17 = sun_times(date(2026, 5, 17), latitude, longitude)
+    assert may_17.condition == NORMAL
+    assert near(may_17.sunrise, 2026, 5, 17, 1, 17) and near(may_17.sunset, 2026, 5, 18, 0, 27)
+    may_18 = sun_times(date(2026, 5, 18), latitude, longitude)
+    assert near(may_18.sunrise, 2026, 5, 18, 0, 52)
+    assert (may_18.sunset, may_18.condition) == (None, POLAR_DAY)
+    may_19 = sun_times(date(2026, 5, 19), latitude, longitude)
+    assert (may_19.sunrise, may_19.sunset, may_19.condition) == (None, None, POLAR_DAY)
+
+
+def test_the_first_sunset_after_polar_day_is_found():
+    # Same source, month=7: up all day through July 25; July 26 sunset 00:36 then sunrise 01:06;
+    # July 27 sunset 00:12, sunrise 01:29, sunset 23:58.
+    latitude, longitude, _ = TROMSO
+    july_24 = sun_times(date(2026, 7, 24), latitude, longitude)
+    assert (july_24.sunrise, july_24.sunset, july_24.condition) == (None, None, POLAR_DAY)
+    july_25 = sun_times(date(2026, 7, 25), latitude, longitude)
+    assert july_25.sunrise is None and near(july_25.sunset, 2026, 7, 26, 0, 36)
+    july_26 = sun_times(date(2026, 7, 26), latitude, longitude)
+    assert near(july_26.sunrise, 2026, 7, 26, 1, 6) and near(july_26.sunset, 2026, 7, 27, 0, 12)
+    july_27 = sun_times(date(2026, 7, 27), latitude, longitude)
+    assert near(july_27.sunrise, 2026, 7, 27, 1, 29) and near(july_27.sunset, 2026, 7, 27, 23, 58)
 
 
 def test_events_are_utc_and_surround_solar_noon():

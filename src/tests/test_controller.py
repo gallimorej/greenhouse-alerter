@@ -14,6 +14,7 @@ from greenhouse.controller import (
     Reason,
     Settings,
     active_window,
+    window_starting,
     decide,
     in_active_hours,
     in_cycle,
@@ -463,6 +464,80 @@ def test_polar_day_and_night_use_the_fallback_times(day, why):
         f"No sunset: {why} at this latitude. Using the fallback time 23:00.",
     )
     assert active_window(datetime(*day, 23, 30, tzinfo=zone), LONGYEARBYEN)[1] is False
+
+
+TROMSO = Settings(timezone="Europe/Oslo", latitude=69.6492, longitude=18.9553,
+                  active_start_source=SUNRISE, active_end=time(12, 0))
+
+
+def test_the_last_sunrise_before_polar_day_is_used_not_the_fallback():
+    # May 18, 2026 in Tromsø: the sun rises at 00:51 and doesn't set again until July.
+    oslo = ZoneInfo("Europe/Oslo")
+    window, is_active = active_window(datetime(2026, 5, 18, 1, 0, tzinfo=oslo), TROMSO)
+    assert is_active and window.start_source == SUNRISE and not window.notes
+    assert hhmm(window) == ("05-18 00:51", "05-18 12:00")
+    window, _ = active_window(datetime(2026, 5, 19, 7, 0, tzinfo=oslo), TROMSO)
+    assert window.start_source == FIXED and hhmm(window) == ("05-19 06:00", "05-19 12:00")
+    assert window.notes == (
+        "No sunrise: the sun doesn't set on May 19 at this latitude. Using the fallback time 06:00.",)
+
+
+def test_a_fallback_that_makes_the_window_overnight_keeps_its_note():
+    # No sunset today, so the 06:00 fallback, which is before the 18:00 start: the window runs to
+    # tomorrow's sunset, and the reason has to stay visible.
+    s = replace(SUN, active_start_source=FIXED, active_start=time(18, 0), active_end=time(6, 0))
+    sets = fake_sun({date(2026, 7, 15): (None, None), date(2026, 7, 16): (None, time(20, 0))})
+    window, is_active = active_window(at(19, 0), s, sets)
+    assert is_active and hhmm(window) == ("07-15 18:00", "07-16 20:00")
+    assert (window.start_source, window.end_source) == (FIXED, SUNSET)
+    assert window.notes == (
+        "No sunset: there is no sunset on Jul 15 at this location. Using the fallback time 06:00.",
+        "So the active hours run overnight to the next day's stop.",
+    )
+
+
+def test_an_overnight_window_notes_a_fallback_on_either_day():
+    s = replace(SUN, active_start_source=FIXED, active_start=time(18, 0), active_end=time(6, 0))
+    window, _ = active_window(at(19, 0), s, fake_sun(default=(None, None)))
+    assert hhmm(window) == ("07-15 18:00", "07-16 06:00") and window.end_source == FIXED
+    assert window.notes == (
+        "No sunset: there is no sunset on Jul 15 at this location. Using the fallback time 06:00.",
+        "So the active hours run overnight to the next day's stop.",
+        "No sunset: there is no sunset on Jul 16 at this location. Using the fallback time 06:00.",
+    )
+    # Tomorrow's fallback alone, when today's sunset is real but before the start.
+    sets = fake_sun({date(2026, 7, 15): (None, time(17, 0)), date(2026, 7, 16): (None, None)})
+    window, _ = active_window(at(19, 0), s, sets)
+    assert window.notes == (
+        "No sunset: there is no sunset on Jul 16 at this location. Using the fallback time 06:00.",)
+
+
+def test_fixed_hours_are_decided_and_reported_on_the_wall_clock_when_clocks_go_forward():
+    # March 8, 2026: 02:00-03:00 doesn't exist in New York. 02:30-04:00 is active from 03:00, as it
+    # always was, and is reported as configured, not moved to 03:30.
+    s = Settings(active_start=time(2, 30), active_end=time(4, 0))
+    for utc_hour, minute, active in ((6, 59, False), (7, 0, True), (7, 15, True), (7, 59, True), (8, 0, False)):
+        window, is_active = active_window(datetime(2026, 3, 8, utc_hour, minute, tzinfo=UTC), s)
+        assert is_active is active
+        assert window.wall_clock and hhmm(window) == ("03-08 02:30", "03-08 04:00")
+    d = decide(datetime(2026, 3, 8, 7, 15, tzinfo=UTC), s, None, BASELINED)
+    assert d.in_active_hours and d.window.start.strftime("%H:%M") == "02:30"
+
+
+def test_fixed_hours_are_decided_and_reported_on_the_wall_clock_when_clocks_go_back():
+    # November 1, 2026: 01:00-02:00 happens twice. 01:30-03:00 is inactive at 01:15 both times.
+    s = Settings(active_start=time(1, 30), active_end=time(3, 0))
+    for utc_hour, minute, active in ((5, 15, False), (5, 30, True), (6, 15, False), (6, 30, True), (8, 0, False)):
+        window, is_active = active_window(datetime(2026, 11, 1, utc_hour, minute, tzinfo=UTC), s)
+        assert is_active is active
+        assert window.wall_clock and hhmm(window) == ("11-01 01:30", "11-01 03:00")
+
+
+def test_window_starting_is_todays_even_while_last_nights_is_running():
+    overnight = Settings(active_start=time(20, 0), active_end=time(4, 0))
+    assert hhmm(active_window(at(3, 0), overnight)[0]) == ("07-14 20:00", "07-15 04:00")
+    assert hhmm(window_starting(date(2026, 7, 15), overnight)) == ("07-15 20:00", "07-16 04:00")
+    assert hhmm(window_starting(date(2026, 7, 15), SUN)) == ("07-15 05:55", "07-15 20:33")
 
 
 def test_only_the_missing_end_falls_back():

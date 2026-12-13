@@ -1,5 +1,5 @@
 from dataclasses import replace
-from datetime import timedelta
+from datetime import time, timedelta
 
 import pytest
 
@@ -111,6 +111,39 @@ def test_fixed_window_is_recorded_too(make):
     assert (window["start_source"], window["end_source"]) == ("fixed", "fixed")
     assert result.detail["window_start"] == "2026-07-15T06:00:00-04:00"
     assert result.detail["window_end"] == "2026-07-15T23:00:00-04:00"
+    assert result.detail["window_wall_clock"] is True
+    assert (window["start_time"], window["end_time"]) == ("06:00", "23:00")
+    assert (window["start_date"], window["end_date"]) == ("2026-07-15", "2026-07-15")
+
+
+def test_fixed_hours_in_a_skipped_hour_are_recorded_as_configured(make):
+    store, sensors, fans, clock = make(controller=Settings(active_start=time(2, 30), active_end=time(4, 0)))
+    clock.t = utc(2026, 3, 8, 7, 15)  # 03:15 in New York; 02:30 was skipped
+    result = tick(store, sensors, fans, clock)
+    status = store.read_raw(STATUS)
+    assert status["in_active_hours"] is True
+    assert (status["active_window"]["start_time"], status["active_window"]["end_time"]) == ("02:30", "04:00")
+    assert result.detail["window_start"].startswith("2026-03-08T02:30:00")
+
+
+def test_a_fallback_that_makes_the_window_overnight_is_in_status_and_log(make):
+    # Tromsø on July 25, 2026: the sun is still up all day, so the stop falls back to 06:00, before
+    # the 18:00 start; the first sunset since May comes at 00:38 that night.
+    tromso = Settings(timezone="Europe/Oslo", latitude=69.6492, longitude=18.9553,
+                      active_start=time(18, 0), active_end=time(6, 0), active_end_source="sunset")
+    store, sensors, fans, clock = make(controller=tromso)
+    clock.t = utc(2026, 7, 25, 18, 0)  # 20:00 in Tromsø
+    result = tick(store, sensors, fans, clock)
+    notes = [
+        "No sunset: the sun doesn't set on Jul 25 at this latitude. Using the fallback time 06:00.",
+        "So the active hours run overnight to the next day's stop.",
+    ]
+    window = store.read_raw(STATUS)["active_window"]
+    assert window["notes"] == notes and result.detail["window_notes"] == notes
+    assert (window["start"], window["end"]) == (utc(2026, 7, 25, 16, 0), utc(2026, 7, 25, 22, 38))
+    assert (window["end_source"], result.detail["window_end_source"]) == ("sunset", "sunset")
+    assert result.detail["window_wall_clock"] is False and "start_time" not in window
+    assert store.read_raw(STATUS)["in_active_hours"] is True
 
 
 def test_after_sunset_hot_fans_go_off_but_cycles_still_run(make):
