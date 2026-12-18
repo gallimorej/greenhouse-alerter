@@ -249,6 +249,19 @@ def test_settings_page_offers_sources_and_an_optional_location(admin):
     assert "With the saved settings, the hours that start today: 06:00 (fixed time) – 23:00 (fixed time)." in page
 
 
+def test_settings_page_groups_each_boundary_with_its_time_and_the_location_together(admin):
+    page = admin.get("/admin/settings", headers=ADMIN).get_data(as_text=True)
+    groups = {
+        re.search(r"<legend>(.*?)</legend>", group).group(1): re.findall(r'name="(\w+)"', group)
+        for group in re.findall(r'<fieldset class="group">.*?</fieldset>', page, flags=re.S)
+    }
+    assert groups == {
+        "Temperature control starts": ["active_start_source", "active_start"],
+        "Temperature control stops": ["active_end_source", "active_end"],
+        "Location": ["timezone", "latitude", "longitude"],
+    }
+
+
 def test_settings_preview_is_tonights_window_while_last_nights_is_running(admin, store, clock):
     store.update_config(
         lambda c: c.__class__(**{**c.__dict__, "controller": Settings(active_start=time(20, 0), active_end=time(4, 0))}),

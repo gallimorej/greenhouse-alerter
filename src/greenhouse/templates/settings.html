@@ -18,11 +18,11 @@
     {% if errors.get(name) %}<small class="bad">{{ errors[name] }}</small>{% endif %}
   </label>
 {%- endmacro %}
-{% macro coordinate(name, label, current, lo, hi, hint) -%}
+{% macro coordinate(name, label, current, lo, hi, hint=None) -%}
   <label class="field{% if errors.get(name) %} invalid{% endif %}">
     <span>{{ label }}</span>
     <input name="{{ name }}" type="number" step="any" min="{{ lo }}" max="{{ hi }}" value="{{ value(name, '' if current is none else current) }}">
-    {% if errors.get(name) %}<small class="bad">{{ errors[name] }}</small>{% else %}<small class="muted">{{ hint }}</small>{% endif %}
+    {% if errors.get(name) %}<small class="bad">{{ errors[name] }}</small>{% elif hint %}<small class="muted">{{ hint }}</small>{% endif %}
   </label>
 {%- endmacro %}
 {% block content %}
@@ -45,15 +45,29 @@
 
   <section class="card">
     <h2>Active hours</h2>
-    <div class="fields">
-      {{ source("active_start_source", "Temperature control starts", c.active_start_source, [("fixed", "At a fixed time"), ("sunrise", "At sunrise")]) }}
-      {{ field("active_start", "Start time", c.active_start.strftime("%H:%M"), type="time", hint="Used with a fixed start, and on a day with no sunrise.") }}
-      {{ source("active_end_source", "And stops (exclusive)", c.active_end_source, [("fixed", "At a fixed time"), ("sunset", "At sunset")]) }}
-      {{ field("active_end", "Stop time", c.active_end.strftime("%H:%M"), type="time", hint="Used with a fixed stop, and on a day with no sunset.") }}
-      {{ field("timezone", "Time zone", c.timezone, type="text") }}
-      {{ coordinate("latitude", "Latitude (°)", c.latitude, -90, 90, "Decimal degrees, north positive. Needed for sunrise or sunset.") }}
-      {{ coordinate("longitude", "Longitude (°)", c.longitude, -180, 180, "Decimal degrees, east positive (the Americas are negative).") }}
-    </div>
+    <fieldset class="group">
+      <legend>Temperature control starts</legend>
+      <div class="fields pair">
+        {{ source("active_start_source", "When", c.active_start_source, [("fixed", "At a fixed time"), ("sunrise", "At sunrise")]) }}
+        {{ field("active_start", "Time", c.active_start.strftime("%H:%M"), type="time", hint="Also the fallback on a day with no sunrise.") }}
+      </div>
+    </fieldset>
+    <fieldset class="group">
+      <legend>Temperature control stops</legend>
+      <div class="fields pair">
+        {{ source("active_end_source", "When", c.active_end_source, [("fixed", "At a fixed time"), ("sunset", "At sunset")]) }}
+        {{ field("active_end", "Time", c.active_end.strftime("%H:%M"), type="time", hint="The stop minute is excluded. Also the fallback on a day with no sunset.") }}
+      </div>
+    </fieldset>
+    <fieldset class="group">
+      <legend>Location</legend>
+      <div class="fields trio">
+        {{ field("timezone", "Time zone", c.timezone, type="text") }}
+        {{ coordinate("latitude", "Latitude (°)", c.latitude, -90, 90) }}
+        {{ coordinate("longitude", "Longitude (°)", c.longitude, -180, 180) }}
+      </div>
+      <p class="muted">Latitude and longitude are in decimal degrees: north and east are positive, so the Americas have a negative longitude. Needed for sunrise or sunset.</p>
+    </fieldset>
     <p class="muted">Outside these hours temperature control is off; cycles still run. If the stop is earlier than the start on a given day, the hours run overnight to the next day's stop.</p>
     {% if today %}
       <p class="muted">With the saved settings, the hours that start today: {% if today.empty %}none{% else %}{{ today.text }}{% endif %}.{% for note in today.notes %} {{ note }}{% endfor %}</p>
