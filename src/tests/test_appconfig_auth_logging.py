@@ -36,6 +36,31 @@ def test_round_trip_preserves_every_field():
     assert appconfig.from_dict(data) == config
 
 
+def test_round_trip_preserves_a_sun_window_and_location():
+    config = AppConfig(controller=Settings(
+        active_start_source="sunrise", active_end_source="sunset", latitude=38.9072, longitude=-77.0369))
+    data = appconfig.to_dict(config)
+    assert data["controller"]["active_start_source"] == "sunrise"
+    assert data["controller"]["active_start"] == "06:00"  # the fallback is kept
+    assert data["controller"]["latitude"] == 38.9072
+    assert appconfig.from_dict(data) == config
+    assert appconfig.to_dict(AppConfig())["controller"]["latitude"] is None
+    assert appconfig.from_dict(appconfig.to_dict(AppConfig())) == AppConfig()
+
+
+def test_a_document_saved_before_window_sources_loads_as_fixed_times():
+    legacy = {"controller": {"active_start": "05:30", "active_end": "21:00", "timezone": "America/Chicago"}}
+    settings = appconfig.from_dict(legacy).controller
+    assert (settings.active_start, settings.active_end) == (time(5, 30), time(21, 0))
+    assert (settings.active_start_source, settings.active_end_source) == ("fixed", "fixed")
+    assert settings.latitude is None and settings.longitude is None and not settings.uses_sun
+
+
+def test_a_stored_sun_source_without_a_location_raises():
+    with pytest.raises(ValueError, match="latitude and longitude"):
+        appconfig.from_dict({"controller": {"active_start_source": "sunrise"}})
+
+
 def test_partial_document_fills_defaults():
     config = appconfig.from_dict({"active_sensor_id": "s1", "controller": {"high_f": 99}})
     assert config.active_sensor_id == "s1"

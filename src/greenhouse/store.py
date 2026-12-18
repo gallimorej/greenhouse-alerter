@@ -57,6 +57,28 @@ class TickPlan:
     dispatch: Dispatch | None
 
 
+def window_status(window, zone: str) -> dict | None:
+    """The active hours a tick used, with the time zone it used, for the dashboard."""
+    if window is None:
+        return None
+    status = {} if not window.wall_clock else {
+        # A stored instant can't hold a time the clocks skip, so the configured times go as text.
+        "start_time": window.start.strftime("%H:%M"),
+        "end_time": window.end.strftime("%H:%M"),
+        "start_date": window.start.date().isoformat(),
+        "end_date": window.end.date().isoformat(),
+    }
+    return status | {
+        "start": window.start,
+        "end": window.end,
+        "start_source": window.start_source,
+        "end_source": window.end_source,
+        "notes": list(window.notes),
+        "empty": window.empty,
+        "timezone": zone,
+    }
+
+
 def _override_from(data: dict | None) -> Override | None:
     if not data or "on" not in data:
         return None
@@ -296,6 +318,7 @@ class Store:
                 reason=decision.reason.value,
                 sensor_fresh=decision.sensor_fresh,
                 in_active_hours=decision.in_active_hours,
+                active_window=window_status(decision.window, config.controller.timezone),
                 in_cycle=decision.in_cycle,
                 send_due=check.should_send,
                 send_why=check.why,

@@ -7,7 +7,7 @@ from datetime import datetime, time, timedelta
 
 from greenhouse import appconfig
 from greenhouse.appconfig import AppConfig
-from greenhouse.controller import Settings
+from greenhouse.controller import FIXED, SUNRISE, SUNSET, Settings
 
 EVENT_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 OVERRIDE_MAX = timedelta(hours=12)
@@ -46,6 +46,20 @@ def _time(form, name, errors):
         return None
 
 
+def _choice(form, name, errors, allowed):
+    value = form.get(name, FIXED)
+    if value not in allowed:
+        errors[name] = "Choose one of the listed options."
+        return None
+    return value
+
+
+def _optional_float(form, name, errors, limit):
+    if not form.get(name, "").strip():
+        return None
+    return _float(form, name, errors, -limit, limit)
+
+
 def parse_settings(form, current: AppConfig) -> tuple[AppConfig | None, dict[str, str]]:
     errors: dict[str, str] = {}
     values = {
@@ -54,10 +68,24 @@ def parse_settings(form, current: AppConfig) -> tuple[AppConfig | None, dict[str
         "timezone": form.get("timezone", "").strip(),
         "active_start": _time(form, "active_start", errors),
         "active_end": _time(form, "active_end", errors),
+        "active_start_source": _choice(form, "active_start_source", errors, (FIXED, SUNRISE)),
+        "active_end_source": _choice(form, "active_end_source", errors, (FIXED, SUNSET)),
+        "latitude": _optional_float(form, "latitude", errors, 90),
+        "longitude": _optional_float(form, "longitude", errors, 180),
         "cycle_interval_minutes": _int(form, "cycle_interval_minutes", errors, 5, 1440),
         "cycle_offset_minutes": _int(form, "cycle_offset_minutes", errors, 0, 1439),
         "cycle_duration_minutes": _int(form, "cycle_duration_minutes", errors, 0, 120),
     }
+    if values["active_start"] is not None and values["active_start"] == values["active_end"]:
+        errors["active_end"] = "Must differ from the start time."
+    located = {name: values[name] is not None for name in ("latitude", "longitude")}
+    for name, other in (("latitude", "longitude"), ("longitude", "latitude")):
+        if not located[name] and located[other] and name not in errors:
+            errors[name] = f"Enter the {name} too, or clear the {other}."
+    if not any(located.values()) and "latitude" not in errors and "longitude" not in errors:
+        for name, event in (("active_start_source", SUNRISE), ("active_end_source", SUNSET)):
+            if values[name] == event:
+                errors[name] = f"Set the greenhouse latitude and longitude to use {event}."
     stale = _int(form, "stale_after_minutes", errors, 5, 240)
     reassert = _int(form, "reassert_after_minutes", errors, 5, 720)
     poll = _int(form, "sensor_poll_minutes", errors, 1, 30)

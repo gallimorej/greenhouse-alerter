@@ -71,7 +71,7 @@ table.switches form.inline { margin: 0; }
 .field { display: flex; flex-direction: column; gap: .25rem; }
 .field span { font-size: .875rem; font-weight: 600; }
 .field input, select { font: inherit; padding: .4rem .5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); min-width: 0; }
-.field.invalid input { border-color: var(--bad); }
+.field.invalid input, .field.invalid select { border-color: var(--bad); }
 form.override { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
 form.override label { display: flex; gap: .4rem; align-items: center; }
 .pending { color: var(--muted); font-style: italic; }
