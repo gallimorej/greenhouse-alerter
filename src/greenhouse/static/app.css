@@ -72,7 +72,9 @@ table.switches form.inline { margin: 0; }
 .field span { font-size: .875rem; font-weight: 600; }
 .field input, select { font: inherit; padding: .4rem .5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); min-width: 0; }
 .field.invalid input, .field.invalid select { border-color: var(--bad); }
-.field input:disabled { opacity: .55; cursor: not-allowed; }
+/* A disabled input loses its fill and gets a dashed outline; its label dims with it. */
+.field input:disabled { background: transparent; border-style: dashed; color: var(--muted); opacity: .7; cursor: not-allowed; }
+.field:has(input:disabled) > span { color: var(--muted); }
 /* A labeled row of related fields. min-inline-size undoes a fieldset's built-in minimum width. */
 .group { border: 0; padding: 0; margin: 0 0 1rem; min-inline-size: 0; }
 .group legend { padding: 0; margin-bottom: .4rem; font-weight: 600; }
