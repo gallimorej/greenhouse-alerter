@@ -1,5 +1,6 @@
 import re
 from datetime import datetime, time, timedelta, timezone
+from html.parser import HTMLParser
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -262,10 +263,34 @@ def test_settings_page_groups_each_boundary_with_its_time_and_the_location_toget
     }
 
 
+class ScriptTags(HTMLParser):
+    """Collects each script element's attributes and inline text."""
+
+    def __init__(self):
+        super().__init__()
+        self.found, self.inside = [], False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self.found.append((dict(attrs), ""))
+            self.inside = True
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.inside = False
+
+    def handle_data(self, data):
+        if self.inside:
+            attrs, text = self.found[-1]
+            self.found[-1] = (attrs, text + data.strip())
+
+
 def test_settings_page_loads_its_script_from_a_file_and_marks_each_pair_for_it(admin):
     page = admin.get("/admin/settings", headers=ADMIN).get_data(as_text=True)
-    assert re.findall(r"<script[^>]*>", page) == ['<script src="/static/settings.js" defer>']
-    assert "<script" not in re.sub(r'<script src="/static/settings.js" defer></script>', "", page)  # CSP: none inline
+    scripts = ScriptTags()
+    scripts.feed(page)
+    # One script, from a file, with nothing inline: the CSP allows only script-src 'self'.
+    assert scripts.found == [({"src": "/static/settings.js", "defer": None}, "")]
     with admin.get("/static/settings.js") as script:
         assert script.status_code == 200 and "javascript" in script.content_type
     groups = re.findall(r'<fieldset class="group">.*?</fieldset>', page, flags=re.S)
