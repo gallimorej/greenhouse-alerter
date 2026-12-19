@@ -1,5 +1,6 @@
 import re
 from datetime import datetime, time, timedelta, timezone
+from html.parser import HTMLParser
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -247,6 +248,81 @@ def test_settings_page_offers_sources_and_an_optional_location(admin):
     latitude = re.search(r'<input name="latitude"[^>]*>', page).group(0)
     assert 'step="any"' in latitude and 'value=""' in latitude and "required" not in latitude
     assert "With the saved settings, the hours that start today: 06:00 (fixed time) – 23:00 (fixed time)." in page
+
+
+def test_settings_page_groups_each_boundary_with_its_time_and_the_location_together(admin):
+    page = admin.get("/admin/settings", headers=ADMIN).get_data(as_text=True)
+    groups = {
+        re.search(r"<legend>(.*?)</legend>", group).group(1): re.findall(r'name="(\w+)"', group)
+        for group in re.findall(r'<fieldset class="group">.*?</fieldset>', page, flags=re.S)
+    }
+    assert groups == {
+        "Temperature control starts": ["active_start_source", "active_start"],
+        "Temperature control stops": ["active_end_source", "active_end"],
+        "Location": ["timezone", "latitude", "longitude"],
+    }
+
+
+class ScriptTags(HTMLParser):
+    """Collects each script element's attributes and inline text."""
+
+    def __init__(self):
+        super().__init__()
+        self.found, self.inside = [], False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script":
+            self.found.append((dict(attrs), ""))
+            self.inside = True
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.inside = False
+
+    def handle_data(self, data):
+        if self.inside:
+            attrs, text = self.found[-1]
+            self.found[-1] = (attrs, text + data.strip())
+
+
+def test_settings_page_loads_its_script_from_a_file_and_marks_each_pair_for_it(admin):
+    page = admin.get("/admin/settings", headers=ADMIN).get_data(as_text=True)
+    scripts = ScriptTags()
+    scripts.feed(page)
+    # One script, from a file, with nothing inline: the CSP allows only script-src 'self'.
+    assert scripts.found == [({"src": "/static/settings.js", "defer": None}, "")]
+    with admin.get("/static/settings.js") as script:
+        assert script.status_code == 200 and "javascript" in script.content_type
+    groups = re.findall(r'<fieldset class="group">.*?</fieldset>', page, flags=re.S)
+    marks = [
+        (re.findall(r'<select name="(\w+)" data-source>', group), re.findall(r'<input name="(\w+)"[^>]* data-time ', group))
+        for group in groups
+    ]
+    assert marks == [(["active_start_source"], ["active_start"]), (["active_end_source"], ["active_end"]), ([], [])]
+    assert "disabled" not in "".join(groups)  # the script disables; without it every field works
+
+
+@pytest.mark.parametrize("source", ["fixed", "sunrise"])
+def test_a_missing_start_time_is_an_error_whatever_the_source(source):
+    form = {k: v for k, v in SUN_FORM.items() if k != "active_start"} | {"active_start_source": source}
+    new, errors = forms.parse_settings(MultiDict(form), AppConfig())
+    assert new is None and "active_start" in errors
+
+
+@pytest.mark.parametrize("source", ["fixed", "sunset"])
+def test_a_missing_stop_time_is_an_error_whatever_the_source(source):
+    form = {k: v for k, v in SUN_FORM.items() if k != "active_end"} | {"active_end_source": source}
+    new, errors = forms.parse_settings(MultiDict(form), AppConfig())
+    assert new is None and "active_end" in errors
+
+
+def test_saving_a_sun_source_with_edited_times_keeps_both(admin, store):
+    # What the browser sends after: choose a fixed time, edit it, switch back to the sun, save.
+    resp = post(admin, "/admin/settings", SUN_FORM | {"active_start": "05:15", "active_end": "21:45"})
+    assert resp.status_code == 302
+    c = store.get_config().controller
+    assert (c.active_start_source, c.active_end_source) == ("sunrise", "sunset")
+    assert (c.active_start, c.active_end) == (time(5, 15), time(21, 45))
 
 
 def test_settings_preview_is_tonights_window_while_last_nights_is_running(admin, store, clock):
