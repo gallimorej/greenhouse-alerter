@@ -71,7 +71,14 @@ table.switches form.inline { margin: 0; }
 .field { display: flex; flex-direction: column; gap: .25rem; }
 .field span { font-size: .875rem; font-weight: 600; }
 .field input, select { font: inherit; padding: .4rem .5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); min-width: 0; }
-.field.invalid input { border-color: var(--bad); }
+.field.invalid input, .field.invalid select { border-color: var(--bad); }
+.field input:disabled { opacity: .55; cursor: not-allowed; }
+/* A labeled row of related fields. min-inline-size undoes a fieldset's built-in minimum width. */
+.group { border: 0; padding: 0; margin: 0 0 1rem; min-inline-size: 0; }
+.group legend { padding: 0; margin-bottom: .4rem; font-weight: 600; }
+.group > p { margin: .4rem 0 0; }
+.fields.pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.fields.trio { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 form.override { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
 form.override label { display: flex; gap: .4rem; align-items: center; }
 .pending { color: var(--muted); font-style: italic; }
@@ -100,6 +107,7 @@ details summary { cursor: pointer; font-weight: 600; }
 
 /* On phones, keep chart labels readable: the chart keeps a minimum width and scrolls inside its card. */
 @media (max-width: 640px) {
+  .fields.pair, .fields.trio { grid-template-columns: minmax(0, 1fr); }
   svg.chart { min-width: 600px; }
   /* rtl on the scroller makes it open at the right end (the newest data); the chart itself stays ltr. */
   .chart-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; direction: rtl; }

@@ -10,7 +10,7 @@ import logging
 import secrets as pysecrets
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from flask import Blueprint, Flask, abort, current_app, flash, g, redirect, render_template, request, url_for
@@ -25,7 +25,7 @@ from greenhouse.auth import AuthError, IapVerifier, SchedulerVerifier, Verifier,
 from greenhouse.fans import IftttClient
 from greenhouse.sensors import CallPolicy, SensorPushClient, SensorSource, SensorUnavailable
 from greenhouse.models import Reading
-from greenhouse.store import EVENTS_MAX, LINK_CHECK, Store
+from greenhouse.store import EVENTS_MAX, LINK_CHECK, Store, window_status
 from greenhouse.worker import run_tick
 
 log = logging.getLogger(__name__)
@@ -152,6 +152,7 @@ def dashboard():
     return render_template(
         "dashboard.html",
         now=now,
+        window=window_display(status.get("active_window"), status.get("updated_at"), config.controller.timezone),
         config=config,
         controller=data["controller"],
         status=status,
@@ -217,8 +218,19 @@ def set_override():
 
 @admin_bp.get("/settings")
 def settings():
-    config = services().store.get_config()
-    return render_template("settings.html", config=config, form=None, errors={})
+    return _settings_page(services().store.get_config(), None, {})
+
+
+def _settings_page(config, form, errors):
+    now = services().now()
+    try:
+        # The hours that start today, also while last night's are still running.
+        zone = config.controller.timezone
+        window = controller.window_starting(now.astimezone(ZoneInfo(zone)).date(), config.controller)
+        today = window_display(window_status(window, zone), now, zone)
+    except Exception:  # the page must still open so a bad saved value can be fixed
+        today = None
+    return render_template("settings.html", config=config, form=form, errors=errors, today=today)
 
 
 @admin_bp.post("/settings")
@@ -227,7 +239,7 @@ def save_settings():
     current = s.store.get_config()
     new, errors = forms.parse_settings(request.form, current)
     if errors:
-        return render_template("settings.html", config=current, form=request.form, errors=errors), 400
+        return _settings_page(current, request.form, errors), 400
     diff = forms.settings_diff(current, new)
     if not diff:
         flash("No changes.", "info")
@@ -547,6 +559,40 @@ def unlink_sensor():
 
 
 # --- factory -------------------------------------------------------------------------------
+
+SOURCE_LABELS = {controller.FIXED: "fixed time", controller.SUNRISE: "sunrise", controller.SUNSET: "sunset"}
+
+
+def window_display(window: dict | None, as_of: datetime | None, current_zone: str) -> dict | None:
+    """Text for the active hours a tick used, in the time zone that tick used.
+
+    None for a status written before windows were recorded, a paused tick, or anything malformed.
+    A boundary that isn't on the tick's local date carries its date.
+    """
+    try:
+        zone_name = window["timezone"]
+        zone = ZoneInfo(zone_name)
+        today = as_of.astimezone(zone).date()
+
+        def side(key):
+            if window.get(key + "_time"):  # two fixed times: as configured, not as an instant
+                text, day = str(window[key + "_time"]), date.fromisoformat(window[key + "_date"])
+            else:
+                local = window[key].astimezone(zone)
+                text, day = f"{local:%H:%M}", local.date()
+            if day != today:
+                text += f" {day:%b} {day.day}"
+            return f"{text} ({SOURCE_LABELS[window[key + '_source']]})"
+
+        return {
+            "text": f"{side('start')} – {side('end')}",
+            "empty": bool(window.get("empty")),
+            "notes": [str(note) for note in window.get("notes") or []],
+            "zone": zone_name if zone_name != current_zone else None,
+        }
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+
 
 def ago_until(then: datetime, now: datetime) -> str:
     minutes = round((then - now).total_seconds() / 60)

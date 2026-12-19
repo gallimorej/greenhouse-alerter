@@ -1,10 +1,29 @@
 {% extends "base.html" %}
 {% block title %}Settings · Greenhouse{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='settings.js') }}" defer></script>{% endblock %}
 {% macro value(name, current) -%}{{ form.get(name, current) if form else current }}{%- endmacro %}
-{% macro field(name, label, current, type="number", step=None, hint=None) -%}
+{% macro field(name, label, current, type="number", step=None, hint=None, mark=None) -%}
   <label class="field{% if errors.get(name) %} invalid{% endif %}">
     <span>{{ label }}</span>
-    <input name="{{ name }}" type="{{ type }}" value="{{ value(name, current) }}"{% if step %} step="{{ step }}"{% endif %} required>
+    <input name="{{ name }}" type="{{ type }}" value="{{ value(name, current) }}"{% if step %} step="{{ step }}"{% endif %}{% if mark %} {{ mark }}{% endif %} required>
+    {% if errors.get(name) %}<small class="bad">{{ errors[name] }}</small>{% elif hint %}<small class="muted">{{ hint }}</small>{% endif %}
+  </label>
+{%- endmacro %}
+{# data-source and data-time (mark="data-time" above) pair a select with its time for settings.js. #}
+{% macro source(name, label, current, options) -%}
+  {% set chosen = value(name, current) %}
+  <label class="field{% if errors.get(name) %} invalid{% endif %}">
+    <span>{{ label }}</span>
+    <select name="{{ name }}" data-source>
+      {% for key, text in options %}<option value="{{ key }}"{% if chosen == key %} selected{% endif %}>{{ text }}</option>{% endfor %}
+    </select>
+    {% if errors.get(name) %}<small class="bad">{{ errors[name] }}</small>{% endif %}
+  </label>
+{%- endmacro %}
+{% macro coordinate(name, label, current, lo, hi, hint=None) -%}
+  <label class="field{% if errors.get(name) %} invalid{% endif %}">
+    <span>{{ label }}</span>
+    <input name="{{ name }}" type="number" step="any" min="{{ lo }}" max="{{ hi }}" value="{{ value(name, '' if current is none else current) }}">
     {% if errors.get(name) %}<small class="bad">{{ errors[name] }}</small>{% elif hint %}<small class="muted">{{ hint }}</small>{% endif %}
   </label>
 {%- endmacro %}
@@ -28,11 +47,33 @@
 
   <section class="card">
     <h2>Active hours</h2>
-    <div class="fields">
-      {{ field("active_start", "Temperature control from", c.active_start.strftime("%H:%M"), type="time") }}
-      {{ field("active_end", "Until (exclusive)", c.active_end.strftime("%H:%M"), type="time", hint="Outside these hours temperature control is off; cycles still run.") }}
-      {{ field("timezone", "Time zone", c.timezone, type="text") }}
-    </div>
+    <fieldset class="group">
+      <legend>Temperature control starts</legend>
+      <div class="fields pair">
+        {{ source("active_start_source", "When", c.active_start_source, [("fixed", "At a fixed time"), ("sunrise", "At sunrise")]) }}
+        {{ field("active_start", "Time", c.active_start.strftime("%H:%M"), type="time", mark="data-time", hint="With sunrise, this is only the fallback for a day with no sunrise. Choose a fixed time to change it.") }}
+      </div>
+    </fieldset>
+    <fieldset class="group">
+      <legend>Temperature control stops</legend>
+      <div class="fields pair">
+        {{ source("active_end_source", "When", c.active_end_source, [("fixed", "At a fixed time"), ("sunset", "At sunset")]) }}
+        {{ field("active_end", "Time", c.active_end.strftime("%H:%M"), type="time", mark="data-time", hint="The stop minute is excluded. With sunset, this is only the fallback for a day with no sunset. Choose a fixed time to change it.") }}
+      </div>
+    </fieldset>
+    <fieldset class="group">
+      <legend>Location</legend>
+      <div class="fields trio">
+        {{ field("timezone", "Time zone", c.timezone, type="text") }}
+        {{ coordinate("latitude", "Latitude (°)", c.latitude, -90, 90) }}
+        {{ coordinate("longitude", "Longitude (°)", c.longitude, -180, 180) }}
+      </div>
+      <p class="muted">Latitude and longitude are in decimal degrees: north and east are positive, so the Americas have a negative longitude. Needed for sunrise or sunset.</p>
+    </fieldset>
+    <p class="muted">Outside these hours temperature control is off; cycles still run. If the stop is earlier than the start on a given day, the hours run overnight to the next day's stop.</p>
+    {% if today %}
+      <p class="muted">With the saved settings, the hours that start today: {% if today.empty %}none{% else %}{{ today.text }}{% endif %}.{% for note in today.notes %} {{ note }}{% endfor %}</p>
+    {% endif %}
   </section>
 
   <section class="card">

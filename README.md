@@ -17,7 +17,7 @@ Firestore "greenhouse"                    SensorPush API, IFTTT Webhooks
 greenhouse-admin    Cloud Run behind IAP; status, kill switch, reconcile, sensor linking
 ```
 
-- **Decision rules:** `src/greenhouse/controller.py`, a pure function covering thresholds with hysteresis, active hours, the hourly cycle, stale readings, the startup baseline and manual overrides.
+- **Decision rules:** `src/greenhouse/controller.py`, a pure function covering thresholds with hysteresis, active hours (fixed times or sunrise and sunset, see [Active hours](#active-hours)), the hourly cycle, stale readings, the startup baseline and manual overrides.
 - **Switches:** the dashboard has four.
   - **Season:** pausing it sends nothing, leaves the fans as they are, skips the sensor, and snoozes every alert (`alerts.py`).
   - **Hourly cycle:** on or off.
@@ -32,6 +32,44 @@ greenhouse-admin    Cloud Run behind IAP; status, kill switch, reconcile, sensor
 
 New deployments start in **shadow mode**: decisions are computed and logged, but no commands are sent until **Send commands** is pressed on the admin page.
 
+## Active hours
+
+Temperature control runs only inside the active hours; the air-circulation cycle runs around the clock regardless. Each end of the active hours is set on its own in Admin → **Settings**:
+
+| End | Choices |
+| --- | --- |
+| Start | a fixed local time, or sunrise |
+| Stop | a fixed local time, or sunset |
+
+So sunrise → sunset, sunrise → 22:00, 06:00 → sunset and 06:00 → 22:00 are all possible. Times are in the configured time zone.
+
+- **Start inclusive, stop exclusive.** With 06:00 → 22:00, 06:00 is the first active minute and 21:59 the last. The sunrise minute is active; the sunset minute is not.
+- **Overnight.** If the stop is earlier than the start on a given day, the hours run overnight to the next day's stop, as a fixed 20:00 → 04:00 always has. This also applies when a sun time crosses a fixed one: 18:00 → sunset in winter runs from 18:00 to the next day's sunset. The Settings page shows the hours that start today with the saved settings.
+- **Location.** Sunrise and sunset need the greenhouse's latitude and longitude in decimal degrees (north and east positive, so the Americas have a negative longitude). Settings can't be saved with a sun time and no location.
+- **Where sun times come from.** `src/greenhouse/sun.py` calculates them on the worker from the date and location: the sun's position from the [NOAA Solar Calculator equations](https://gml.noaa.gov/grad/solcalc/calcdetails.html), followed through the day to find when it crosses the horizon, rounded to the minute. They are within about a minute of published tables at mid-latitudes, and a few minutes on the days polar day starts or ends; hills and trees on the horizon aren't modeled. Nothing is fetched or cached, so there is no outage or stale-data case.
+- **Two in a day.** Around the start or end of polar day a date can have two sunsets or two sunrises. The start is the day's first sunrise; the stop is the first sunset at or after the start.
+- **No sunrise or sunset that day** (polar day or night, or a failed calculation). That end uses its fixed time for the day as a fallback, which is why the time fields stay filled in when a sun time is chosen. The dashboard shows a warning, and the tick's log line carries it in `window_notes`. If the fallback is what makes the hours run overnight, the warning says that too.
+- **Same minute.** If the two ends come out at the same minute on some day, there are no active hours that day, and the dashboard says so. Equal fixed times can't be saved.
+- **Daylight saving.** Two fixed times are compared on the wall clock, as before, and are reported as configured (`window_wall_clock` is true in the log line). With a sun time, the hours are exact instants: a sun time moves by the hour with the clocks, a fixed time means its first occurrence in a repeated hour, and one that falls in a skipped hour moves forward by the gap.
+- **What the last tick used.** The dashboard's Desired card and `controller/status.active_window` show the start and stop the last tick resolved, with their dates and whether each came from a fixed time, sunrise or sunset. The tick's log line has the same in `window_start`, `window_end`, `window_start_source` and `window_end_source`.
+
+The settings live in the `controller` map of `config/settings`. Documents saved before the sources existed have neither source and load as fixed times.
+
+```json
+{
+  "controller": {
+    "timezone": "America/New_York",
+    "active_start_source": "sunrise",
+    "active_start": "06:00",
+    "active_end_source": "fixed",
+    "active_end": "22:00",
+    "latitude": 38.9072,
+    "longitude": -77.0369
+  }
+}
+```
+
+`active_start_source` is `fixed` or `sunrise`; `active_end_source` is `fixed` or `sunset`. Here control starts at sunrise (06:00 only on a day without one) and stops at 22:00.
 ## Dependencies
 
 ### Accounts and hardware
@@ -44,7 +82,7 @@ New deployments start in **shadow mode**: decisions are computed and logged, but
 ### Tools
 
 - Python 3.12 or later.
-- The Google Cloud SDK (`gcloud`). The Firestore emulator, used by some tests, also needs Java (CI uses 21).
+- The Google Cloud SDK (`gcloud`). The Firestore emulator, used by some tests, also needs Java 25 or later.
 - Terraform 1.9 or later (CI pins 1.16.6).
 - Docker, only if you want to build the image locally. CI builds the deployed image.
 
@@ -114,7 +152,8 @@ Edited on the admin **Settings** page and stored in Firestore (`config/settings`
 | Fans on above | 100 °F |
 | Fans off below (in between, they stay as they are) | 90 °F |
 | Time zone | `America/New_York` |
-| Temperature control hours (cycles run at any hour) | 06:00 to 23:00 |
+| Active hours for temperature control (cycles run at any hour) | 06:00 to 23:00, fixed times. Either end can follow sunrise or sunset instead; see [Active hours](#active-hours). |
+| Greenhouse latitude and longitude | not set; needed only for sunrise or sunset |
 | Air-circulation cycle | every 60 minutes, at :05, for 2 minutes |
 | A reading is stale after | 20 minutes |
 | Fetch a new reading every | 3 minutes |

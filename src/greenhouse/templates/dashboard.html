@@ -22,6 +22,11 @@
     <p class="banner error">The linked sensor has no fresh reading{% if status.sensor_error %} ({{ status.sensor_error }}){% endif %}. Temperature control is frozen.</p>
   {% endif %}
 {% endif %}
+{% if window and status and not status.paused %}
+  {% for note in window.notes %}
+    <p class="banner warning">Active hours: {{ note }}</p>
+  {% endfor %}
+{% endif %}
 {% if not config.actuation_enabled %}
   <p class="banner warning">Shadow mode: decisions are computed and logged, but no fan commands are sent.</p>
 {% endif %}
@@ -53,6 +58,9 @@
     {% if status and not status.paused %}
       <p class="big">{{ {True: "ON", False: "OFF", None: "—"}[status.desired_on] }}</p>
       <p>{{ status.reason }}</p>
+      {% if window %}
+        <p class="muted">Last tick's active hours: {% if window.empty %}none{% else %}{{ window.text }}{% endif %}{% if window.zone %} · {{ window.zone }}{% endif %}</p>
+      {% endif %}
       <p class="muted">Updated {{ status.updated_at|ago(now) }}</p>
     {% elif status and status.paused %}
       <p class="big">—</p>
