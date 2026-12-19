@@ -262,6 +262,44 @@ def test_settings_page_groups_each_boundary_with_its_time_and_the_location_toget
     }
 
 
+def test_settings_page_loads_its_script_from_a_file_and_marks_each_pair_for_it(admin):
+    page = admin.get("/admin/settings", headers=ADMIN).get_data(as_text=True)
+    assert re.findall(r"<script[^>]*>", page) == ['<script src="/static/settings.js" defer>']
+    assert "<script" not in re.sub(r'<script src="/static/settings.js" defer></script>', "", page)  # CSP: none inline
+    with admin.get("/static/settings.js") as script:
+        assert script.status_code == 200 and "javascript" in script.content_type
+    groups = re.findall(r'<fieldset class="group">.*?</fieldset>', page, flags=re.S)
+    marks = [
+        (re.findall(r'<select name="(\w+)" data-source>', group), re.findall(r'<input name="(\w+)"[^>]* data-time ', group))
+        for group in groups
+    ]
+    assert marks == [(["active_start_source"], ["active_start"]), (["active_end_source"], ["active_end"]), ([], [])]
+    assert "disabled" not in "".join(groups)  # the script disables; without it every field works
+
+
+@pytest.mark.parametrize("source", ["fixed", "sunrise"])
+def test_a_missing_start_time_is_an_error_whatever_the_source(source):
+    form = {k: v for k, v in SUN_FORM.items() if k != "active_start"} | {"active_start_source": source}
+    new, errors = forms.parse_settings(MultiDict(form), AppConfig())
+    assert new is None and "active_start" in errors
+
+
+@pytest.mark.parametrize("source", ["fixed", "sunset"])
+def test_a_missing_stop_time_is_an_error_whatever_the_source(source):
+    form = {k: v for k, v in SUN_FORM.items() if k != "active_end"} | {"active_end_source": source}
+    new, errors = forms.parse_settings(MultiDict(form), AppConfig())
+    assert new is None and "active_end" in errors
+
+
+def test_saving_a_sun_source_with_edited_times_keeps_both(admin, store):
+    # What the browser sends after: choose a fixed time, edit it, switch back to the sun, save.
+    resp = post(admin, "/admin/settings", SUN_FORM | {"active_start": "05:15", "active_end": "21:45"})
+    assert resp.status_code == 302
+    c = store.get_config().controller
+    assert (c.active_start_source, c.active_end_source) == ("sunrise", "sunset")
+    assert (c.active_start, c.active_end) == (time(5, 15), time(21, 45))
+
+
 def test_settings_preview_is_tonights_window_while_last_nights_is_running(admin, store, clock):
     store.update_config(
         lambda c: c.__class__(**{**c.__dict__, "controller": Settings(active_start=time(20, 0), active_end=time(4, 0))}),

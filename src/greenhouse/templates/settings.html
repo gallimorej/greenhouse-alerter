@@ -1,18 +1,20 @@
 {% extends "base.html" %}
 {% block title %}Settings · Greenhouse{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', filename='settings.js') }}" defer></script>{% endblock %}
 {% macro value(name, current) -%}{{ form.get(name, current) if form else current }}{%- endmacro %}
-{% macro field(name, label, current, type="number", step=None, hint=None) -%}
+{% macro field(name, label, current, type="number", step=None, hint=None, mark=None) -%}
   <label class="field{% if errors.get(name) %} invalid{% endif %}">
     <span>{{ label }}</span>
-    <input name="{{ name }}" type="{{ type }}" value="{{ value(name, current) }}"{% if step %} step="{{ step }}"{% endif %} required>
+    <input name="{{ name }}" type="{{ type }}" value="{{ value(name, current) }}"{% if step %} step="{{ step }}"{% endif %}{% if mark %} {{ mark }}{% endif %} required>
     {% if errors.get(name) %}<small class="bad">{{ errors[name] }}</small>{% elif hint %}<small class="muted">{{ hint }}</small>{% endif %}
   </label>
 {%- endmacro %}
+{# data-source and data-time (mark="data-time" above) pair a select with its time for settings.js. #}
 {% macro source(name, label, current, options) -%}
   {% set chosen = value(name, current) %}
   <label class="field{% if errors.get(name) %} invalid{% endif %}">
     <span>{{ label }}</span>
-    <select name="{{ name }}">
+    <select name="{{ name }}" data-source>
       {% for key, text in options %}<option value="{{ key }}"{% if chosen == key %} selected{% endif %}>{{ text }}</option>{% endfor %}
     </select>
     {% if errors.get(name) %}<small class="bad">{{ errors[name] }}</small>{% endif %}
@@ -49,14 +51,14 @@
       <legend>Temperature control starts</legend>
       <div class="fields pair">
         {{ source("active_start_source", "When", c.active_start_source, [("fixed", "At a fixed time"), ("sunrise", "At sunrise")]) }}
-        {{ field("active_start", "Time", c.active_start.strftime("%H:%M"), type="time", hint="Also the fallback on a day with no sunrise.") }}
+        {{ field("active_start", "Time", c.active_start.strftime("%H:%M"), type="time", mark="data-time", hint="With sunrise, this is only the fallback for a day with no sunrise. Choose a fixed time to change it.") }}
       </div>
     </fieldset>
     <fieldset class="group">
       <legend>Temperature control stops</legend>
       <div class="fields pair">
         {{ source("active_end_source", "When", c.active_end_source, [("fixed", "At a fixed time"), ("sunset", "At sunset")]) }}
-        {{ field("active_end", "Time", c.active_end.strftime("%H:%M"), type="time", hint="The stop minute is excluded. Also the fallback on a day with no sunset.") }}
+        {{ field("active_end", "Time", c.active_end.strftime("%H:%M"), type="time", mark="data-time", hint="The stop minute is excluded. With sunset, this is only the fallback for a day with no sunset. Choose a fixed time to change it.") }}
       </div>
     </fieldset>
     <fieldset class="group">
