@@ -152,7 +152,7 @@ Edited on the admin **Settings** page and stored in Firestore (`config/settings`
 | Fans on above | 100 °F |
 | Fans off below (in between, they stay as they are) | 90 °F |
 | Time zone | `America/New_York` |
-| Active hours for temperature control (cycles run at any hour) | 06:00 to 23:00, fixed times. Either end can follow sunrise or sunset instead; see [Active hours](#active-hours). |
+| Active hours for temperature control (cycles run at any hour) | 06:00 to 23:00, fixed times. The start can follow sunrise and the stop can follow sunset instead; see [Active hours](#active-hours). |
 | Greenhouse latitude and longitude | not set; needed only for sunrise or sunset |
 | Air-circulation cycle | every 60 minutes, at :05, for 2 minutes |
 | A reading is stale after | 20 minutes |
@@ -190,7 +190,7 @@ Work in a fork or a separate repository, not this one: the deploy trust is pinne
    - `terraform/bootstrap/backend.tf` and `terraform/versions.tf`: the state bucket, `PROJECT-tfstate`. The bootstrap derives the bucket's name from the project ID.
    - `.github/workflows/ci.yml`: `PROJECT_ID` and `IMAGE`.
 3. Remove the `import` block from `terraform/bootstrap/secrets.tf`. It adopts three secrets that exist only in the original project; without it, Terraform creates all four containers.
-4. Give Terraform credentials for an owner of the project. Being signed in to `gcloud` isn't enough: either run `gcloud auth application-default login`, or set `GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token)` in the shell that runs Terraform.
+4. Give Terraform credentials for an owner of the project. Being signed in to `gcloud` isn't enough: either run `gcloud auth application-default login`, or run `export GOOGLE_OAUTH_ACCESS_TOKEN="$(gcloud auth print-access-token)"` in the shell that runs Terraform.
 5. Fill in the bootstrap variables, apply with local state, then move the state into the bucket the apply created:
 
    ```sh
@@ -286,7 +286,7 @@ terraform -chdir=terraform init
 terraform -chdir=terraform output admin_url
 ```
 
-To roll back, redeploy an earlier image digest; see [Resume](#resume).
+To roll back, first stop automation with the [Rollback](#rollback-stop-automation-and-run-the-fans-by-hand) runbook, then redeploy an earlier image digest as described in [Resume](#resume). Redeploying alone doesn't change the saved switches, so commands stay live if they were.
 
 ## Runbooks
 
